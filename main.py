@@ -161,7 +161,7 @@ def telegram_poll():
                                 with urllib.request.urlopen(url, timeout=8) as response:
                                     quote = json.load(response)
                                 fields = [("Giá", "lastPrice"), ("Biến động 24h (%)", "priceChangePercent"), ("Cao nhất", "highPrice"), ("Thấp nhất", "lowPrice"), ("Khối lượng", "volume")]
-                                telegram_send("MEXC Spot — " + symbol + "\n" + "\n".join(label + ": " + str(quote.get(key, "N/A")) for label, key in fields), chat["id"], inline=[[{"text": "⭐ Lưu", "callback_data": "fav:add:" + symbol}, {"text": "Bỏ lưu", "callback_data": "fav:remove:" + symbol}], [{"text": "⭐ Yêu thích", "callback_data": "fav:list"}], [{"text": "🔄 Cập nhật giá", "callback_data": "price:" + symbol}, {"text": "📊 Lịch sử 7 ngày", "callback_data": "history:" + symbol}]])
+                                telegram_send("MEXC Spot — " + symbol + "\n" + "\n".join(label + ": " + str(quote.get(key, "N/A")) for label, key in fields), chat["id"], inline=[[{"text": "⭐ Lưu", "callback_data": "fav:add:" + symbol}, {"text": "Bỏ lưu", "callback_data": "fav:remove:" + symbol}], [{"text": "⭐ Yêu thích", "callback_data": "fav:list"}], [{"text": "🔄 Cập nhật giá", "callback_data": "price:" + symbol}, {"text": "📊 Lịch sử 7 ngày", "callback_data": "history:" + symbol}], [{"text": "🧮 Tính PNL mô phỏng", "web_app": {"url": "https://tradebottelegram-production.up.railway.app/calculator"}}]])
                             except Exception:
                                 telegram_send("Không lấy được giá MEXC.", chat["id"])
                     continue
@@ -301,6 +301,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
+        if path == "/calculator":
+            body = "<!doctype html><html lang=\"vi\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>PNL mô phỏng</title><style>body{font:17px system-ui;margin:24px;max-width:480px}label{display:block;margin-top:18px}input{box-sizing:border-box;width:100%;padding:12px;font:inherit;border:1px solid #888;border-radius:8px}output{display:block;font-size:30px;margin-top:12px}</style><h2>Tính PNL mô phỏng</h2><p>Bài toán giả định, không đặt lệnh.</p><label>Giá mua giả định<input id=\"b\" type=\"number\" min=\"0\" step=\"any\" value=\"100\"></label><label>Giá bán giả định<input id=\"s\" type=\"number\" min=\"0\" step=\"any\" value=\"105\"></label><label>Số lượng ảo<input id=\"q\" type=\"number\" min=\"0\" step=\"any\" value=\"1\"></label><p>PNL trước phí</p><output id=\"o\"></output><script>function calc(){const v=['b','s','q'].map(id=>document.getElementById(id).valueAsNumber);document.getElementById('o').textContent=v.every(x=>Number.isFinite(x)&&x>0)?((v[1]-v[0])*v[2]).toFixed(4):'Nhập số dương hợp lệ';}document.addEventListener('input',calc);calc();</script></html>".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path in ("/", "/api/status"):
             data = {"ok": True, "mode": "offline_simulation", "platform": "railway"}
             status = 200
