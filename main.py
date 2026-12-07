@@ -7,27 +7,28 @@ from datetime import datetime, timezone
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-def subscriber(row=None):
-    url = os.environ["SUPABASE_URL"].rstrip("/") + "/rest/v1/telegram_subscriber"
+def db(table, query="", row=None):
+    url = os.environ["SUPABASE_URL"].rstrip("/") + "/rest/v1/" + table + query
     key = os.environ["SUPABASE_KEY"]
     headers = {"apikey": key, "Content-Type": "application/json"}
     if key.startswith("eyJ"):
         headers["Authorization"] = "Bearer " + key
     if row is not None:
-        headers["Prefer"] = "resolution=merge-duplicates,return=minimal"
-        req = urllib.request.Request(url, data=json.dumps(row).encode(), headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=8):
-            return row["chat_id"]
-    req = urllib.request.Request(url + "?id=eq.1&select=chat_id", headers=headers)
+        headers["Prefer"] = "resolution=ignore-duplicates,return=representation"
+    req = urllib.request.Request(url, headers=headers, data=None if row is None else json.dumps(row).encode())
     with urllib.request.urlopen(req, timeout=8) as response:
-        rows = json.load(response)
-    return rows[0]["chat_id"] if rows else None
+        return json.load(response)
+
+def account(chat):
+    db("users", "?on_conflict=telegram_chat_id", {"telegram_chat_id": chat})
+    uid = db("users", "?telegram_chat_id=eq." + str(chat) + "&select=id")[0]["id"]
+    db("user_wallets", "?on_conflict=user_id", {"user_id": uid})
+    db("user_settings", "?on_conflict=user_id", {"user_id": uid})
+    return uid
 
 def telegram_send(message, chat=None):
     try:
         token = os.environ["TELEGRAM_BOT_TOKEN"]
-        if chat is None:
-            chat = subscriber()
         if chat is None:
             return False
         req = urllib.request.Request(
@@ -46,9 +47,6 @@ def telegram_poll():
     while True:
         try:
             token = os.environ["TELEGRAM_BOT_TOKEN"]
-            secret = os.environ["TELEGRAM_PAIR_CODE"]
-            if len(secret) < 16:
-                raise ValueError("Pair code too short")
             req = urllib.request.Request(
                 "https://api.telegram.org/bot" + token + "/getUpdates",
                 data=json.dumps({"offset": offset, "timeout": 25, "allowed_updates": ["message"]}).encode(),
@@ -63,15 +61,28 @@ def telegram_poll():
                     continue
                 chat_id = chat["id"]
                 parts = msg.get("text", "").split(maxsplit=1)
-                if not parts or parts[0] != "/start":
+                if not parts:
                     continue
-                if subscriber() == chat_id:
-                    telegram_send("Bot da ket noi. Bao cao chi dung so lieu gia lap.", chat_id)
-                elif len(parts) == 2 and hmac.compare_digest(parts[1].encode(), secret.encode()):
-                    subscriber({"id": 1, "chat_id": chat_id})
-                    telegram_send("Ket noi thanh cong. Bao cao mo phong se gui tai day.", chat_id)
-                else:
-                    telegram_send("Nhap /start kem ma ket noi rieng.", chat_id)
+                command = parts[0]
+                if command == "/start":
+                    account(chat_id)
+                    telegram_send("Chào mừng! Tài khoản mô phỏng riêng đã sẵn sàng.\n/account - Tài khoản\n/balance - Số dư ảo\n/status - Trạng thái\n/pnl - Báo cáo mô phỏng", chat_id)
+                elif command in ("/account", "/balance", "/status", "/pnl"):
+                    rows = db("users", "?telegram_chat_id=eq." + str(chat_id) + "&select=id")
+                    if not rows:
+                        telegram_send("Nhấn /start để đăng ký.", chat_id)
+                        continue
+                    uid = rows[0]["id"]
+                    if command == "/balance":
+                        wallet = db("user_wallets", "?user_id=eq." + str(uid) + "&select=virtual_balance")
+                        telegram_send("Số dư ảo: " + str(wallet[0]["virtual_balance"]), chat_id)
+                    elif command == "/pnl":
+                        sessions = db("simulation_sessions", "?user_id=eq." + str(uid) + "&select=net_pnl&order=id.desc&limit=10")
+                        telegram_send("PNL mô phỏng 10 phiên gần nhất: " + str([s["net_pnl"] for s in sessions]) if sessions else "Chưa có phiên mô phỏng cá nhân.", chat_id)
+                    elif command == "/account":
+                        telegram_send("Mã tài khoản: " + str(uid), chat_id)
+                    else:
+                        telegram_send("Bot đang hoạt động ở chế độ mô phỏng.", chat_id)
         except Exception as exc:
             print("Telegram polling failed:", type(exc).__name__, flush=True)
             time.sleep(10)
@@ -86,7 +97,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(401, {"ok": False, "error": "Unauthorized"})
             return
         if self.path == "/api/telegram/test":
-            sent = telegram_send("Railway: Telegram connection test. Offline demo only.")
+            sent = False
             self.reply(200 if sent else 502, {"ok": sent, "telegram_sent": sent})
             return
         try:
@@ -106,7 +117,7 @@ class Handler(BaseHTTPRequestHandler):
             session = {"started_at": now, "ended_at": now, "initial_balance": 100, "final_balance": 106, "total_trades": 10, "winning_trades": 6, "losing_trades": 4, "gross_profit": 12, "gross_loss": 5, "fees": 1, "status": "completed"}
             insert("simulation_history", history)
             insert("simulation_sessions", session)
-            sent = telegram_send("PHIEN KIEM THU - SO LIEU GIA LAP\nVon ao: 100 -> 106\nLai: 12 | Lo: 5 | Phi: 1\nPNL: +6\nDa luu Supabase.")
+            sent = False
             self.reply(200, {"ok": True, "mode": "offline_simulation", "history": history, "session": session, "net_pnl": 6, "telegram_sent": sent})
         except Exception as exc:
             print("Simulation save failed:", type(exc).__name__, flush=True)
