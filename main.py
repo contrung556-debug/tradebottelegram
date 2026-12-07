@@ -1,14 +1,35 @@
 import json
 import os
 import hmac
+import threading
+import time
 from datetime import datetime, timezone
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-def telegram_send(message):
+def subscriber(row=None):
+    url = os.environ["SUPABASE_URL"].rstrip("/") + "/rest/v1/telegram_subscriber"
+    key = os.environ["SUPABASE_KEY"]
+    headers = {"apikey": key, "Content-Type": "application/json"}
+    if key.startswith("eyJ"):
+        headers["Authorization"] = "Bearer " + key
+    if row is not None:
+        headers["Prefer"] = "resolution=merge-duplicates,return=minimal"
+        req = urllib.request.Request(url, data=json.dumps(row).encode(), headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=8):
+            return row["chat_id"]
+    req = urllib.request.Request(url + "?id=eq.1&select=chat_id", headers=headers)
+    with urllib.request.urlopen(req, timeout=8) as response:
+        rows = json.load(response)
+    return rows[0]["chat_id"] if rows else None
+
+def telegram_send(message, chat=None):
     try:
         token = os.environ["TELEGRAM_BOT_TOKEN"]
-        chat = os.environ["TELEGRAM_CHAT_ID"]
+        if chat is None:
+            chat = subscriber()
+        if chat is None:
+            return False
         req = urllib.request.Request(
             "https://api.telegram.org/bot" + token + "/sendMessage",
             data=json.dumps({"chat_id": chat, "text": message}).encode(),
@@ -19,6 +40,41 @@ def telegram_send(message):
     except Exception as exc:
         print("Telegram send failed:", type(exc).__name__, flush=True)
         return False
+
+def telegram_poll():
+    offset = 0
+    while True:
+        try:
+            token = os.environ["TELEGRAM_BOT_TOKEN"]
+            secret = os.environ["TELEGRAM_PAIR_CODE"]
+            if len(secret) < 16:
+                raise ValueError("Pair code too short")
+            req = urllib.request.Request(
+                "https://api.telegram.org/bot" + token + "/getUpdates",
+                data=json.dumps({"offset": offset, "timeout": 25, "allowed_updates": ["message"]}).encode(),
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=35) as response:
+                updates = json.load(response).get("result", [])
+            for update in updates:
+                offset = update["update_id"] + 1
+                msg = update.get("message", {})
+                chat = msg.get("chat", {})
+                if chat.get("type") != "private":
+                    continue
+                chat_id = chat["id"]
+                parts = msg.get("text", "").split(maxsplit=1)
+                if not parts or parts[0] != "/start":
+                    continue
+                if subscriber() == chat_id:
+                    telegram_send("Bot da ket noi. Bao cao chi dung so lieu gia lap.", chat_id)
+                elif len(parts) == 2 and hmac.compare_digest(parts[1].encode(), secret.encode()):
+                    subscriber({"id": 1, "chat_id": chat_id})
+                    telegram_send("Ket noi thanh cong. Bao cao mo phong se gui tai day.", chat_id)
+                else:
+                    telegram_send("Nhap /start kem ma ket noi rieng.", chat_id)
+        except Exception as exc:
+            print("Telegram polling failed:", type(exc).__name__, flush=True)
+            time.sleep(10)
 
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
@@ -97,4 +153,5 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 if __name__ == "__main__":
+    threading.Thread(target=telegram_poll, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "8080"))), Handler).serve_forever()
