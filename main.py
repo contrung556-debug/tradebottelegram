@@ -73,7 +73,7 @@ def market_catalog(chat_id, argument, message_id=None):
                 nav.append({"text": label, "callback_data": value})
         if nav:
             buttons.append(nav)
-        buttons.append([{"text": "🔍 Tìm Token", "callback_data": "search:token"}])
+        buttons.append([{"text": "🔍 Tìm Token", "callback_data": "search:token"}, {"text": "⭐ Yêu thích", "callback_data": "fav:list"}])
         telegram_send(f"Thị trường MEXC Spot — trang {page}/{pages}\n" + ("Chọn cặp để xem giá." if lines else "Không tìm thấy.") + "\nTìm kiếm: /market BTC", chat_id, inline=buttons, message_id=message_id)
     except urllib.error.HTTPError as exc:
         telegram_send("Không truy cập được danh mục MEXC (HTTP " + str(exc.code) + ").", chat_id)
@@ -107,7 +107,33 @@ def telegram_poll():
                     except Exception:
                         pass
                     action = callback.get("data", "")
-                    if action == "search:token":
+                    if action.startswith("fav:"):
+                        try:
+                            uid = account(chat["id"])
+                            query = "?user_id=eq." + str(uid)
+                            if action == "fav:list":
+                                rows = db("favorite_symbols", query + "&select=symbol&order=symbol&limit=100")
+                                buttons = [[{"text": x["symbol"], "callback_data": "price:" + x["symbol"]}] for x in rows]
+                                telegram_send("⭐ Token yêu thích (tối đa 100 hiển thị)" if rows else "Chưa có Token yêu thích.", chat["id"], inline=buttons)
+                            else:
+                                op, symbol = action[4:].split(":", 1)
+                                if not (symbol.isascii() and symbol.isalnum() and len(symbol) <= 40):
+                                    continue
+                                if op == "add":
+                                    db("favorite_symbols", "?on_conflict=user_id,symbol", {"user_id": uid, "symbol": symbol})
+                                    telegram_send("Đã lưu " + symbol, chat["id"])
+                                elif op == "remove":
+                                    key = os.environ["SUPABASE_KEY"]
+                                    headers = {"apikey": key}
+                                    if key.startswith("eyJ"):
+                                        headers["Authorization"] = "Bearer " + key
+                                    req = urllib.request.Request(os.environ["SUPABASE_URL"].rstrip("/") + "/rest/v1/favorite_symbols" + query + "&symbol=eq." + symbol, headers=headers, method="DELETE")
+                                    with urllib.request.urlopen(req, timeout=8):
+                                        pass
+                                    telegram_send("Đã bỏ lưu " + symbol, chat["id"])
+                        except Exception:
+                            telegram_send("Không truy cập được danh sách yêu thích. Kiểm tra bảng favorite_symbols.", chat["id"])
+                    elif action == "search:token":
                         pending_search.add(chat["id"])
                         telegram_send("Nhập tên Token cần tìm (ví dụ BTC, ETH). Gửi /cancel để hủy.", chat["id"])
                     elif action.startswith("market:"):
@@ -120,7 +146,7 @@ def telegram_poll():
                                 with urllib.request.urlopen(url, timeout=8) as response:
                                     quote = json.load(response)
                                 fields = [("Giá", "lastPrice"), ("Biến động 24h (%)", "priceChangePercent"), ("Cao nhất", "highPrice"), ("Thấp nhất", "lowPrice"), ("Khối lượng", "volume")]
-                                telegram_send("MEXC Spot — " + symbol + "\n" + "\n".join(label + ": " + str(quote.get(key, "N/A")) for label, key in fields), chat["id"])
+                                telegram_send("MEXC Spot — " + symbol + "\n" + "\n".join(label + ": " + str(quote.get(key, "N/A")) for label, key in fields), chat["id"], inline=[[{"text": "⭐ Lưu", "callback_data": "fav:add:" + symbol}, {"text": "Bỏ lưu", "callback_data": "fav:remove:" + symbol}], [{"text": "⭐ Yêu thích", "callback_data": "fav:list"}]])
                             except Exception:
                                 telegram_send("Không lấy được giá MEXC.", chat["id"])
                     continue
