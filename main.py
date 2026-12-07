@@ -29,7 +29,7 @@ def account(chat):
     db("user_settings", "?on_conflict=user_id", {"user_id": uid})
     return uid
 
-def telegram_send(message, chat=None, menu=False):
+def telegram_send(message, chat=None, menu=False, inline=None, message_id=None):
     try:
         token = os.environ["TELEGRAM_BOT_TOKEN"]
         if chat is None:
@@ -37,8 +37,13 @@ def telegram_send(message, chat=None, menu=False):
         payload = {"chat_id": chat, "text": message}
         if menu:
             payload["reply_markup"] = {"keyboard": [["👤 Tài khoản", "💰 Số dư ảo"], ["📊 PNL mô phỏng", "🟢 Trạng thái"], ["📜 Lịch sử", "🧪 Phiên kiểm thử"], ["📅 Báo cáo", "⚙️ Cài đặt"], ["📈 Biểu đồ", "🔔 Đổi thông báo"], ["📈 Thị trường"]], "resize_keyboard": True}
+        if inline is not None:
+            payload["reply_markup"] = {"inline_keyboard": inline}
+        if message_id is not None:
+            payload["message_id"] = message_id
+        method = "editMessageText" if message_id is not None else "sendMessage"
         req = urllib.request.Request(
-            "https://api.telegram.org/bot" + token + "/sendMessage",
+            "https://api.telegram.org/bot" + token + "/" + method,
             data=json.dumps(payload).encode(),
             headers={"Content-Type": "application/json"},
             method="POST")
@@ -48,7 +53,7 @@ def telegram_send(message, chat=None, menu=False):
         print("Telegram send failed:", type(exc).__name__, flush=True)
         return False
 
-def market_catalog(chat_id, argument):
+def market_catalog(chat_id, argument, message_id=None):
     parts = argument.split()
     page = int(parts[-1]) if parts and parts[-1].isdigit() else 1
     page = max(1, page)
@@ -60,7 +65,15 @@ def market_catalog(chat_id, argument):
         pages = max(1, (len(pairs)+9)//10)
         page = min(page, pages)
         lines = pairs[(page-1)*10:page*10]
-        telegram_send("Danh mục Spot chỉ đọc — trang " + str(page) + "/" + str(pages) + "\n" + ("\n".join(lines) or "Không tìm thấy.") + "\nDùng /market BTC hoặc /market 2 để tìm và chuyển trang.", chat_id)
+        buttons = [[{"text": p, "callback_data": "price:" + p.replace("/", "")} for p in lines[i:i+2]] for i in range(0, len(lines), 2)]
+        nav = []
+        for label, target in (("⬅️ Trước", page-1), ("Tiếp ➡️", page+1)):
+            value = "market:" + term + " " + str(target)
+            if 1 <= target <= pages and len(value.encode()) <= 64:
+                nav.append({"text": label, "callback_data": value})
+        if nav:
+            buttons.append(nav)
+        telegram_send(f"Thị trường MEXC Spot — trang {page}/{pages}\n" + ("Chọn cặp để xem giá." if lines else "Không tìm thấy.") + "\nTìm kiếm: /market BTC", chat_id, inline=buttons, message_id=message_id)
     except urllib.error.HTTPError as exc:
         telegram_send("Không truy cập được danh mục MEXC (HTTP " + str(exc.code) + ").", chat_id)
     except Exception:
@@ -73,12 +86,39 @@ def telegram_poll():
             token = os.environ["TELEGRAM_BOT_TOKEN"]
             req = urllib.request.Request(
                 "https://api.telegram.org/bot" + token + "/getUpdates",
-                data=json.dumps({"offset": offset, "timeout": 25, "allowed_updates": ["message"]}).encode(),
+                data=json.dumps({"offset": offset, "timeout": 25, "allowed_updates": ["message", "callback_query"]}).encode(),
                 headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=35) as response:
                 updates = json.load(response).get("result", [])
             for update in updates:
                 offset = update["update_id"] + 1
+                callback = update.get("callback_query")
+                if callback:
+                    msg = callback.get("message", {})
+                    chat = msg.get("chat", {})
+                    if chat.get("type") != "private" or callback.get("from", {}).get("id") != chat.get("id"):
+                        continue
+                    req = urllib.request.Request("https://api.telegram.org/bot" + token + "/answerCallbackQuery", data=json.dumps({"callback_query_id": callback["id"]}).encode(), headers={"Content-Type": "application/json"})
+                    try:
+                        with urllib.request.urlopen(req, timeout=5):
+                            pass
+                    except Exception:
+                        pass
+                    action = callback.get("data", "")
+                    if action.startswith("market:"):
+                        market_catalog(chat["id"], action[7:], msg["message_id"])
+                    elif action.startswith("price:"):
+                        symbol = action[6:]
+                        if symbol.isascii() and symbol.isalnum() and len(symbol) <= 40:
+                            try:
+                                url = "https://api.mexc.com/api/v3/ticker/24hr?" + urllib.parse.urlencode({"symbol": symbol})
+                                with urllib.request.urlopen(url, timeout=8) as response:
+                                    quote = json.load(response)
+                                fields = [("Giá", "lastPrice"), ("Biến động 24h (%)", "priceChangePercent"), ("Cao nhất", "highPrice"), ("Thấp nhất", "lowPrice"), ("Khối lượng", "volume")]
+                                telegram_send("MEXC Spot — " + symbol + "\n" + "\n".join(label + ": " + str(quote.get(key, "N/A")) for label, key in fields), chat["id"])
+                            except Exception:
+                                telegram_send("Không lấy được giá MEXC.", chat["id"])
+                    continue
                 msg = update.get("message", {})
                 chat = msg.get("chat", {})
                 if chat.get("type") != "private":
