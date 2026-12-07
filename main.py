@@ -138,6 +138,21 @@ def telegram_poll():
                         telegram_send("Nhập tên Token cần tìm (ví dụ BTC, ETH). Gửi /cancel để hủy.", chat["id"])
                     elif action.startswith("market:"):
                         market_catalog(chat["id"], action[7:], msg["message_id"])
+                    elif action.startswith("history:"):
+                        symbol = action[8:]
+                        if symbol.isascii() and symbol.isalnum() and len(symbol) <= 40:
+                            try:
+                                url = "https://api.mexc.com/api/v3/klines?" + urllib.parse.urlencode({"symbol": symbol, "interval": "1d", "limit": 7})
+                                with urllib.request.urlopen(url, timeout=8) as response:
+                                    candles = json.load(response)
+                                values = [Decimal(str(x[4])) for x in candles]
+                                low, high = min(values), max(values)
+                                bars = "▁▂▃▄▅▆▇█"
+                                chart = "".join(bars[int((v-low)*7/(high-low)) if high != low else 3] for v in values)
+                                lines = [datetime.fromtimestamp(x[0]/1000, timezone.utc).strftime("%d/%m") + ": " + str(x[4]) for x in candles]
+                                telegram_send("MEXC — " + symbol + " — giá đóng cửa ngày (UTC; ngày hiện tại có thể chưa đóng)\n" + chart + "\n" + "\n".join(lines), chat["id"])
+                            except Exception:
+                                telegram_send("Không tải được lịch sử giá.", chat["id"])
                     elif action.startswith("price:"):
                         symbol = action[6:]
                         if symbol.isascii() and symbol.isalnum() and len(symbol) <= 40:
@@ -146,7 +161,7 @@ def telegram_poll():
                                 with urllib.request.urlopen(url, timeout=8) as response:
                                     quote = json.load(response)
                                 fields = [("Giá", "lastPrice"), ("Biến động 24h (%)", "priceChangePercent"), ("Cao nhất", "highPrice"), ("Thấp nhất", "lowPrice"), ("Khối lượng", "volume")]
-                                telegram_send("MEXC Spot — " + symbol + "\n" + "\n".join(label + ": " + str(quote.get(key, "N/A")) for label, key in fields), chat["id"], inline=[[{"text": "⭐ Lưu", "callback_data": "fav:add:" + symbol}, {"text": "Bỏ lưu", "callback_data": "fav:remove:" + symbol}], [{"text": "⭐ Yêu thích", "callback_data": "fav:list"}]])
+                                telegram_send("MEXC Spot — " + symbol + "\n" + "\n".join(label + ": " + str(quote.get(key, "N/A")) for label, key in fields), chat["id"], inline=[[{"text": "⭐ Lưu", "callback_data": "fav:add:" + symbol}, {"text": "Bỏ lưu", "callback_data": "fav:remove:" + symbol}], [{"text": "⭐ Yêu thích", "callback_data": "fav:list"}], [{"text": "🔄 Cập nhật giá", "callback_data": "price:" + symbol}, {"text": "📊 Lịch sử 7 ngày", "callback_data": "history:" + symbol}]])
                             except Exception:
                                 telegram_send("Không lấy được giá MEXC.", chat["id"])
                     continue
@@ -174,6 +189,17 @@ def telegram_poll():
                             continue
                 if command in ("/market", "📈 Thị trường"):
                     market_catalog(chat_id, parts[1] if command == "/market" and len(parts)>1 else "")
+                elif command == "/calc":
+                    try:
+                        args = parts[1].split()
+                        if len(args) != 3 or any(len(x)>30 for x in args):
+                            raise ValueError()
+                        buy, sell, qty = map(Decimal, args)
+                        if not all(x.is_finite() and Decimal("0") < x <= Decimal("1000000000") for x in (buy, sell, qty)):
+                            raise ValueError()
+                        telegram_send("Bài toán giả lập, không đặt lệnh.\nPNL trước phí: " + str((sell-buy)*qty), chat_id)
+                    except Exception:
+                        telegram_send("Cú pháp: /calc 100 105 1 (giá mua giả định, giá bán giả định, số lượng ảo)", chat_id)
                 elif command == "/start":
                     account(chat_id)
                     telegram_send("Chào mừng! Tài khoản mô phỏng riêng đã sẵn sàng.\n/account - Tài khoản\n/balance - Số dư ảo\n/status - Trạng thái\n/pnl - Báo cáo mô phỏng", chat_id, menu=True)
