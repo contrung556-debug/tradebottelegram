@@ -73,6 +73,7 @@ def market_catalog(chat_id, argument, message_id=None):
                 nav.append({"text": label, "callback_data": value})
         if nav:
             buttons.append(nav)
+        buttons.append([{"text": "🔍 Tìm Token", "callback_data": "search:token"}])
         telegram_send(f"Thị trường MEXC Spot — trang {page}/{pages}\n" + ("Chọn cặp để xem giá." if lines else "Không tìm thấy.") + "\nTìm kiếm: /market BTC", chat_id, inline=buttons, message_id=message_id)
     except urllib.error.HTTPError as exc:
         telegram_send("Không truy cập được danh mục MEXC (HTTP " + str(exc.code) + ").", chat_id)
@@ -81,6 +82,7 @@ def market_catalog(chat_id, argument, message_id=None):
 
 def telegram_poll():
     offset = 0
+    pending_search = set()
     while True:
         try:
             token = os.environ["TELEGRAM_BOT_TOKEN"]
@@ -105,7 +107,10 @@ def telegram_poll():
                     except Exception:
                         pass
                     action = callback.get("data", "")
-                    if action.startswith("market:"):
+                    if action == "search:token":
+                        pending_search.add(chat["id"])
+                        telegram_send("Nhập tên Token cần tìm (ví dụ BTC, ETH). Gửi /cancel để hủy.", chat["id"])
+                    elif action.startswith("market:"):
                         market_catalog(chat["id"], action[7:], msg["message_id"])
                     elif action.startswith("price:"):
                         symbol = action[6:]
@@ -128,6 +133,19 @@ def telegram_poll():
                 if not parts:
                     continue
                 command = {"👤 Tài khoản": "/account", "💰 Số dư ảo": "/balance", "📊 PNL mô phỏng": "/pnl", "🟢 Trạng thái": "/status", "📜 Lịch sử": "/history", "🧪 Phiên kiểm thử": "/demo", "📅 Báo cáo": "/report", "⚙️ Cài đặt": "/settings", "📈 Biểu đồ": "/chart", "🔔 Đổi thông báo": "/notifications", "📈 Thị trường": "/market"}.get(msg.get("text", ""), parts[0])
+                if chat_id in pending_search:
+                    pending_search.discard(chat_id)
+                    if command == "/cancel":
+                        telegram_send("Đã hủy tìm kiếm.", chat_id)
+                        continue
+                    if not command.startswith("/"):
+                        term = msg.get("text", "").strip().upper()
+                        if 1 <= len(term) <= 24 and term.isascii() and all(ch.isalnum() or ch == "/" for ch in term):
+                            market_catalog(chat_id, term)
+                            continue
+                        if command == parts[0]:
+                            telegram_send("Tên Token không hợp lệ. Bấm Tìm Token để thử lại.", chat_id)
+                            continue
                 if command in ("/market", "📈 Thị trường"):
                     market_catalog(chat_id, parts[1] if command == "/market" and len(parts)>1 else "")
                 elif command == "/start":
