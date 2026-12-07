@@ -1,6 +1,7 @@
 from http.server import BaseHTTPRequestHandler
 import json
 import urllib.request
+import urllib.error
 from datetime import datetime, timezone
 
 class handler(BaseHTTPRequestHandler):
@@ -15,8 +16,13 @@ class handler(BaseHTTPRequestHandler):
                 raise ValueError("Insufficient data")
             result = {"ok": True, "mode": "educational_read_only", "symbol": "BTCUSDT", "price": prices[-1], "ma7": sum(closed[-7:])/7, "ma25": sum(closed[-25:])/25, "timestamp": datetime.now(timezone.utc).isoformat()}
             status = 200
-        except Exception:
-            result = {"ok": False, "error": "Market data unavailable"}
+        except urllib.error.HTTPError as exc:
+            print(f"Market data upstream HTTP {exc.code}", flush=True)
+            result = {"ok": False, "error": "Upstream HTTP error", "upstream_status": exc.code}
+            status = 502
+        except Exception as exc:
+            print(f"Market data error: {type(exc).__name__}", flush=True)
+            result = {"ok": False, "error": "Market data unavailable", "error_type": type(exc).__name__}
             status = 502
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
