@@ -26,14 +26,17 @@ def account(chat):
     db("user_settings", "?on_conflict=user_id", {"user_id": uid})
     return uid
 
-def telegram_send(message, chat=None):
+def telegram_send(message, chat=None, menu=False):
     try:
         token = os.environ["TELEGRAM_BOT_TOKEN"]
         if chat is None:
             return False
+        payload = {"chat_id": chat, "text": message}
+        if menu:
+            payload["reply_markup"] = {"keyboard": [["👤 Tài khoản", "💰 Số dư ảo"], ["📊 PNL mô phỏng", "🟢 Trạng thái"]], "resize_keyboard": True}
         req = urllib.request.Request(
             "https://api.telegram.org/bot" + token + "/sendMessage",
-            data=json.dumps({"chat_id": chat, "text": message}).encode(),
+            data=json.dumps(payload).encode(),
             headers={"Content-Type": "application/json"},
             method="POST")
         with urllib.request.urlopen(req, timeout=8) as response:
@@ -63,10 +66,10 @@ def telegram_poll():
                 parts = msg.get("text", "").split(maxsplit=1)
                 if not parts:
                     continue
-                command = parts[0]
+                command = {"👤 Tài khoản": "/account", "💰 Số dư ảo": "/balance", "📊 PNL mô phỏng": "/pnl", "🟢 Trạng thái": "/status"}.get(msg.get("text", ""), parts[0])
                 if command == "/start":
                     account(chat_id)
-                    telegram_send("Chào mừng! Tài khoản mô phỏng riêng đã sẵn sàng.\n/account - Tài khoản\n/balance - Số dư ảo\n/status - Trạng thái\n/pnl - Báo cáo mô phỏng", chat_id)
+                    telegram_send("Chào mừng! Tài khoản mô phỏng riêng đã sẵn sàng.\n/account - Tài khoản\n/balance - Số dư ảo\n/status - Trạng thái\n/pnl - Báo cáo mô phỏng", chat_id, menu=True)
                 elif command in ("/account", "/balance", "/status", "/pnl"):
                     rows = db("users", "?telegram_chat_id=eq." + str(chat_id) + "&select=id")
                     if not rows:
