@@ -54,15 +54,15 @@ def market_catalog(chat_id, argument):
     page = max(1, page)
     term = " ".join(parts[:-1] if parts and parts[-1].isdigit() else parts).upper()
     try:
-        with urllib.request.urlopen("https://api.binance.com/api/v3/exchangeInfo", timeout=10) as response:
+        with urllib.request.urlopen("https://api.mexc.com/api/v3/exchangeInfo", timeout=10) as response:
             data = json.load(response)
-        pairs = sorted(s["baseAsset"] + "/" + s["quoteAsset"] for s in data["symbols"] if s["status"] == "TRADING" and s.get("isSpotTradingAllowed") and term in (s["baseAsset"] + "/" + s["quoteAsset"]))
+        pairs = sorted(s["baseAsset"] + "/" + s["quoteAsset"] for s in data["symbols"] if str(s["status"]) in ("1", "TRADING", "ENABLED") and s.get("isSpotTradingAllowed") and term in (s["baseAsset"] + "/" + s["quoteAsset"]))
         pages = max(1, (len(pairs)+9)//10)
         page = min(page, pages)
         lines = pairs[(page-1)*10:page*10]
         telegram_send("Danh mục Spot chỉ đọc — trang " + str(page) + "/" + str(pages) + "\n" + ("\n".join(lines) or "Không tìm thấy.") + "\nDùng /market BTC hoặc /market 2 để tìm và chuyển trang.", chat_id)
     except urllib.error.HTTPError as exc:
-        telegram_send("Không truy cập được danh mục Binance (HTTP " + str(exc.code) + ").", chat_id)
+        telegram_send("Không truy cập được danh mục MEXC (HTTP " + str(exc.code) + ").", chat_id)
     except Exception:
         telegram_send("Không tải được danh mục thị trường.", chat_id)
 
@@ -208,9 +208,9 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 print("Database check failed:", type(exc).__name__, flush=True)
                 data, status = {"ok": False, "database_connected": False}, 502
-        elif path == "/api/binance_status":
+        elif path == "/api/mexc_status":
             try:
-                with urllib.request.urlopen("https://api.binance.com/api/v3/ping", timeout=8) as response:
+                with urllib.request.urlopen("https://api.mexc.com/api/v3/ping", timeout=8) as response:
                     data = {"ok": True, "upstream_http_status": response.status, "response": json.load(response)}
                 status = 200
             except urllib.error.HTTPError as exc:
