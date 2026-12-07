@@ -5,14 +5,33 @@ from datetime import datetime, timezone
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+def telegram_send(message):
+    try:
+        token = os.environ["TELEGRAM_BOT_TOKEN"]
+        chat = os.environ["TELEGRAM_CHAT_ID"]
+        req = urllib.request.Request(
+            "https://api.telegram.org/bot" + token + "/sendMessage",
+            data=json.dumps({"chat_id": chat, "text": message}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST")
+        with urllib.request.urlopen(req, timeout=8) as response:
+            return json.load(response).get("ok") is True
+    except Exception as exc:
+        print("Telegram send failed:", type(exc).__name__, flush=True)
+        return False
+
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
-        if self.path != "/api/simulation/run":
+        if self.path not in ("/api/simulation/run", "/api/telegram/test"):
             self.reply(404, {"ok": False})
             return
         token = os.environ.get("SIMULATION_TOKEN", "")
         if not token or not hmac.compare_digest(self.headers.get("Authorization", "").encode(), ("Bearer " + token).encode()):
             self.reply(401, {"ok": False, "error": "Unauthorized"})
+            return
+        if self.path == "/api/telegram/test":
+            sent = telegram_send("Railway: Telegram connection test. Offline demo only.")
+            self.reply(200 if sent else 502, {"ok": sent, "telegram_sent": sent})
             return
         try:
             url = os.environ["SUPABASE_URL"].rstrip("/")
@@ -31,7 +50,8 @@ class Handler(BaseHTTPRequestHandler):
             session = {"started_at": now, "ended_at": now, "initial_balance": 100, "final_balance": 106, "total_trades": 10, "winning_trades": 6, "losing_trades": 4, "gross_profit": 12, "gross_loss": 5, "fees": 1, "status": "completed"}
             insert("simulation_history", history)
             insert("simulation_sessions", session)
-            self.reply(200, {"ok": True, "mode": "offline_simulation", "history": history, "session": session, "net_pnl": 6})
+            sent = telegram_send("PHIEN KIEM THU - SO LIEU GIA LAP\nVon ao: 100 -> 106\nLai: 12 | Lo: 5 | Phi: 1\nPNL: +6\nDa luu Supabase.")
+            self.reply(200, {"ok": True, "mode": "offline_simulation", "history": history, "session": session, "net_pnl": 6, "telegram_sent": sent})
         except Exception as exc:
             print("Simulation save failed:", type(exc).__name__, flush=True)
             self.reply(502, {"ok": False, "error": "Save failed; partial write possible"})
