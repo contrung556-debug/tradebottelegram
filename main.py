@@ -208,6 +208,17 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 print("Database check failed:", type(exc).__name__, flush=True)
                 data, status = {"ok": False, "database_connected": False}, 502
+        elif path == "/api/binance_status":
+            try:
+                with urllib.request.urlopen("https://api.binance.com/api/v3/ping", timeout=8) as response:
+                    data = {"ok": True, "upstream_http_status": response.status, "response": json.load(response)}
+                status = 200
+            except urllib.error.HTTPError as exc:
+                data = {"ok": False, "upstream_http_status": exc.code, "response": exc.read(4096).decode("utf-8", errors="replace")}
+                status = 502
+            except Exception as exc:
+                data = {"ok": False, "error": type(exc).__name__}
+                status = 502
         elif path == "/api/market":
             prices = [100 + i * 0.2 + (i % 5) * 0.1 for i in range(50)]
             data = {"ok": True, "mode": "offline_simulation", "source": "synthetic", "price": prices[-1], "ma7": sum(prices[-7:])/7, "ma25": sum(prices[-25:])/25}
