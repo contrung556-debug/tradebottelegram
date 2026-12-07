@@ -6,6 +6,8 @@ import time
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 import urllib.request
+import urllib.error
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 def db(table, query="", row=None):
@@ -34,7 +36,7 @@ def telegram_send(message, chat=None, menu=False):
             return False
         payload = {"chat_id": chat, "text": message}
         if menu:
-            payload["reply_markup"] = {"keyboard": [["👤 Tài khoản", "💰 Số dư ảo"], ["📊 PNL mô phỏng", "🟢 Trạng thái"], ["📜 Lịch sử", "🧪 Phiên kiểm thử"], ["📅 Báo cáo", "⚙️ Cài đặt"], ["📈 Biểu đồ", "🔔 Đổi thông báo"]], "resize_keyboard": True}
+            payload["reply_markup"] = {"keyboard": [["👤 Tài khoản", "💰 Số dư ảo"], ["📊 PNL mô phỏng", "🟢 Trạng thái"], ["📜 Lịch sử", "🧪 Phiên kiểm thử"], ["📅 Báo cáo", "⚙️ Cài đặt"], ["📈 Biểu đồ", "🔔 Đổi thông báo"], ["📈 Thị trường"]], "resize_keyboard": True}
         req = urllib.request.Request(
             "https://api.telegram.org/bot" + token + "/sendMessage",
             data=json.dumps(payload).encode(),
@@ -45,6 +47,24 @@ def telegram_send(message, chat=None, menu=False):
     except Exception as exc:
         print("Telegram send failed:", type(exc).__name__, flush=True)
         return False
+
+def market_catalog(chat_id, argument):
+    parts = argument.split()
+    page = int(parts[-1]) if parts and parts[-1].isdigit() else 1
+    page = max(1, page)
+    term = " ".join(parts[:-1] if parts and parts[-1].isdigit() else parts).upper()
+    try:
+        with urllib.request.urlopen("https://api.binance.com/api/v3/exchangeInfo", timeout=10) as response:
+            data = json.load(response)
+        pairs = sorted(s["baseAsset"] + "/" + s["quoteAsset"] for s in data["symbols"] if s["status"] == "TRADING" and s.get("isSpotTradingAllowed") and term in (s["baseAsset"] + "/" + s["quoteAsset"]))
+        pages = max(1, (len(pairs)+9)//10)
+        page = min(page, pages)
+        lines = pairs[(page-1)*10:page*10]
+        telegram_send("Danh mục Spot chỉ đọc — trang " + str(page) + "/" + str(pages) + "\n" + ("\n".join(lines) or "Không tìm thấy.") + "\nDùng /market BTC hoặc /market 2 để tìm và chuyển trang.", chat_id)
+    except urllib.error.HTTPError as exc:
+        telegram_send("Không truy cập được danh mục Binance (HTTP " + str(exc.code) + ").", chat_id)
+    except Exception:
+        telegram_send("Không tải được danh mục thị trường.", chat_id)
 
 def telegram_poll():
     offset = 0
@@ -67,8 +87,10 @@ def telegram_poll():
                 parts = msg.get("text", "").split(maxsplit=1)
                 if not parts:
                     continue
-                command = {"👤 Tài khoản": "/account", "💰 Số dư ảo": "/balance", "📊 PNL mô phỏng": "/pnl", "🟢 Trạng thái": "/status", "📜 Lịch sử": "/history", "🧪 Phiên kiểm thử": "/demo", "📅 Báo cáo": "/report", "⚙️ Cài đặt": "/settings", "📈 Biểu đồ": "/chart", "🔔 Đổi thông báo": "/notifications"}.get(msg.get("text", ""), parts[0])
-                if command == "/start":
+                command = {"👤 Tài khoản": "/account", "💰 Số dư ảo": "/balance", "📊 PNL mô phỏng": "/pnl", "🟢 Trạng thái": "/status", "📜 Lịch sử": "/history", "🧪 Phiên kiểm thử": "/demo", "📅 Báo cáo": "/report", "⚙️ Cài đặt": "/settings", "📈 Biểu đồ": "/chart", "🔔 Đổi thông báo": "/notifications", "📈 Thị trường": "/market"}.get(msg.get("text", ""), parts[0])
+                if command in ("/market", "📈 Thị trường"):
+                    market_catalog(chat_id, parts[1] if command == "/market" and len(parts)>1 else "")
+                elif command == "/start":
                     account(chat_id)
                     telegram_send("Chào mừng! Tài khoản mô phỏng riêng đã sẵn sàng.\n/account - Tài khoản\n/balance - Số dư ảo\n/status - Trạng thái\n/pnl - Báo cáo mô phỏng", chat_id, menu=True)
                 elif command in ("/account", "/balance", "/status", "/pnl", "/history", "/demo", "/report", "/settings", "/chart", "/notifications"):
