@@ -18,6 +18,8 @@ class handler(BaseHTTPRequestHandler):
             status = 200
         except urllib.error.HTTPError as exc:
             print(f"Market data upstream HTTP {exc.code}", flush=True)
+            error_body = exc.read(4096).decode("utf-8", errors="replace")
+            print(f"Binance response: {error_body!r}", flush=True)
             result = {"ok": False, "error": "Upstream HTTP error", "upstream_status": exc.code}
             status = 502
         except Exception as exc:
