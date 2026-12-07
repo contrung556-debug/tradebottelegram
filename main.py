@@ -3,7 +3,8 @@ import os
 import hmac
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+from decimal import Decimal
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -33,7 +34,7 @@ def telegram_send(message, chat=None, menu=False):
             return False
         payload = {"chat_id": chat, "text": message}
         if menu:
-            payload["reply_markup"] = {"keyboard": [["👤 Tài khoản", "💰 Số dư ảo"], ["📊 PNL mô phỏng", "🟢 Trạng thái"]], "resize_keyboard": True}
+            payload["reply_markup"] = {"keyboard": [["👤 Tài khoản", "💰 Số dư ảo"], ["📊 PNL mô phỏng", "🟢 Trạng thái"], ["📜 Lịch sử", "🧪 Phiên kiểm thử"], ["📅 Báo cáo", "⚙️ Cài đặt"], ["📈 Biểu đồ", "🔔 Đổi thông báo"]], "resize_keyboard": True}
         req = urllib.request.Request(
             "https://api.telegram.org/bot" + token + "/sendMessage",
             data=json.dumps(payload).encode(),
@@ -66,17 +67,49 @@ def telegram_poll():
                 parts = msg.get("text", "").split(maxsplit=1)
                 if not parts:
                     continue
-                command = {"👤 Tài khoản": "/account", "💰 Số dư ảo": "/balance", "📊 PNL mô phỏng": "/pnl", "🟢 Trạng thái": "/status"}.get(msg.get("text", ""), parts[0])
+                command = {"👤 Tài khoản": "/account", "💰 Số dư ảo": "/balance", "📊 PNL mô phỏng": "/pnl", "🟢 Trạng thái": "/status", "📜 Lịch sử": "/history", "🧪 Phiên kiểm thử": "/demo", "📅 Báo cáo": "/report", "⚙️ Cài đặt": "/settings", "📈 Biểu đồ": "/chart", "🔔 Đổi thông báo": "/notifications"}.get(msg.get("text", ""), parts[0])
                 if command == "/start":
                     account(chat_id)
                     telegram_send("Chào mừng! Tài khoản mô phỏng riêng đã sẵn sàng.\n/account - Tài khoản\n/balance - Số dư ảo\n/status - Trạng thái\n/pnl - Báo cáo mô phỏng", chat_id, menu=True)
-                elif command in ("/account", "/balance", "/status", "/pnl"):
+                elif command in ("/account", "/balance", "/status", "/pnl", "/history", "/demo", "/report", "/settings", "/chart", "/notifications"):
                     rows = db("users", "?telegram_chat_id=eq." + str(chat_id) + "&select=id")
                     if not rows:
                         telegram_send("Nhấn /start để đăng ký.", chat_id)
                         continue
                     uid = rows[0]["id"]
-                    if command == "/balance":
+                    if command == "/demo":
+                        now = datetime.now(timezone.utc).isoformat()
+                        db("simulation_sessions", "", {"user_id": uid, "started_at": now, "ended_at": now, "initial_balance": 100, "final_balance": 106, "total_trades": 10, "winning_trades": 6, "losing_trades": 4, "gross_profit": 12, "gross_loss": 5, "fees": 1, "status": "completed"})
+                        telegram_send("Đã lưu ví dụ kế toán giả lập: 100 → 106; PNL +6. Không thay đổi số dư ví ảo.", chat_id)
+                    elif command in ("/history", "/chart", "/report"):
+                        base = "?user_id=eq." + str(uid)
+                        if command == "/report":
+                            lines = []
+                            for days in (1, 7, 30):
+                                since = (datetime.now(timezone.utc)-timedelta(days=days)).isoformat().replace("+", "%2B")
+                                rows = db("simulation_sessions", base + "&started_at=gte." + since + "&select=net_pnl&limit=1000")
+                                total = sum((Decimal(str(x["net_pnl"])) for x in rows), Decimal(0))
+                                lines.append(f"{days} ngày gần nhất: {total} ({len(rows)} phiên)")
+                            telegram_send("Báo cáo giả lập (tối đa 1000 phiên mỗi kỳ):\n" + "\n".join(lines), chat_id)
+                        else:
+                            rows = db("simulation_sessions", base + "&select=id,net_pnl,final_balance&order=id.desc&limit=10")
+                            lines = [f"#{x['id']}: PNL {x['net_pnl']}" if command == "/history" else f"#{x['id']}: {x['final_balance']}" for x in rows]
+                            telegram_send(("Lịch sử giả lập" if command == "/history" else "Số dư cuối từng ví dụ (không phải số dư ví)") + "\n" + ("\n".join(lines) or "Chưa có dữ liệu."), chat_id)
+                    elif command in ("/settings", "/notifications"):
+                        query = "?user_id=eq." + str(uid)
+                        settings = db("user_settings", query + "&select=notifications,language")[0]
+                        if command == "/notifications":
+                            key = os.environ["SUPABASE_KEY"]
+                            headers = {"apikey": key, "Content-Type": "application/json"}
+                            if key.startswith("eyJ"):
+                                headers["Authorization"] = "Bearer " + key
+                            value = not settings["notifications"]
+                            req = urllib.request.Request(os.environ["SUPABASE_URL"].rstrip("/") + "/rest/v1/user_settings" + query, headers=headers, data=json.dumps({"notifications": value}).encode(), method="PATCH")
+                            with urllib.request.urlopen(req, timeout=8):
+                                pass
+                            settings["notifications"] = value
+                        telegram_send("Ngôn ngữ: " + settings["language"] + "\nThông báo: " + ("Bật" if settings["notifications"] else "Tắt"), chat_id)
+                    elif command == "/balance":
                         wallet = db("user_wallets", "?user_id=eq." + str(uid) + "&select=virtual_balance")
                         telegram_send("Số dư ảo: " + str(wallet[0]["virtual_balance"]), chat_id)
                     elif command == "/pnl":
