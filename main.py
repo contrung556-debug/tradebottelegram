@@ -1365,12 +1365,26 @@ async def on_post_shutdown(application: Application):
 
 
 def main():
-    TOKEN = (
-        os.getenv("TELEGRAM_BOT_TOKEN")
-        or os.getenv("BOT_TOKEN")
-        or os.getenv("TELEGRAM_TOKEN")
-        or os.getenv("TOKEN")
+    TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+
+if not TOKEN:
+    raise RuntimeError(
+        "Missing TELEGRAM_BOT_TOKEN"
     )
+
+if ":" not in TOKEN:
+    raise RuntimeError(
+        "Invalid TELEGRAM_BOT_TOKEN format"
+    )
+
+bot_id, secret = TOKEN.split(":", 1)
+
+if not bot_id.isdigit() or not secret:
+    raise RuntimeError(
+        "Invalid Telegram token"
+    )
+
+logging.info("Telegram token loaded successfully")
     app = (
         Application.builder()
         .token(TOKEN)
