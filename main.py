@@ -310,7 +310,14 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def main():
-    TOKEN = "YOUR_TELEGRAM_BOT_TOKEN"
+    import os
+
+TOKEN = (
+    os.getenv("TELEGRAM_BOT_TOKEN")
+    or os.getenv("BOT_TOKEN")
+    or os.getenv("TELEGRAM_TOKEN")
+    or os.getenv("TOKEN")
+)
     app = Application.builder().token(TOKEN).build()
 
     # Lắng nghe lệnh /caigia hoặc nút ReplyKeyboard "🎯 Cài giá"
