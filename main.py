@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import time
@@ -19,12 +20,14 @@ logging.basicConfig(
 # =====================================================================
 # 1. CẤU HÌNH RỦI RO & DỮ LIỆU GIẢ LẬP
 # =====================================================================
+ENGINE_INTERVAL_SEC = 5         # Chu kỳ quét giá (giây)
 MAX_CONSECUTIVE_SL = 3          # Circuit Breaker: thua liên tiếp N lệnh thì tạm dừng auto
 DEFAULT_SLIPPAGE_PCT = 0.5      # Chống trượt giá tối đa (%)
 DEFAULT_COOLDOWN_MIN = 30       # Thời gian nghỉ sau khi chạm SL (phút)
 DEFAULT_BE_TRIGGER_PCT = 3.5    # Lãi đạt bao nhiêu % thì dời SL về hòa vốn
 DEFAULT_PARTIAL_TP_PCT = 3.5    # Mốc chốt lời từng phần (%)
 DEFAULT_PARTIAL_RATIO = 50.0    # Tỷ lệ chốt lời từng phần (%)
+FEE_BUFFER_PCT = 0.2            # Buffer phí giao dịch khi tính hòa vốn (%)
 
 USER_CONFIGS = {
     # user_id: { "BTCUSDT": {...} }
@@ -34,6 +37,21 @@ USER_RISK_STATE = {
     # user_id: { "consecutive_sl": 0, "circuit_breaker": False }
 }
 
+MOCK_PRICES = {
+    "BTCUSDT": 66240.5,
+    "ETHUSDT": 3250.0,
+    "SOLUSDT": 148.2,
+}
+
+SYMBOL_LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
+
+
+def get_symbol_lock(user_id: int, symbol: str) -> asyncio.Lock:
+    key = (user_id, symbol.upper())
+    if key not in SYMBOL_LOCKS:
+        SYMBOL_LOCKS[key] = asyncio.Lock()
+    return SYMBOL_LOCKS[key]
+
 
 def get_risk_state(user_id: int) -> dict:
     return USER_RISK_STATE.setdefault(
@@ -42,17 +60,12 @@ def get_risk_state(user_id: int) -> dict:
 
 
 def get_market_price(symbol: str) -> float:
-    """Giả lập lấy giá thị trường từ MEXC"""
-    mock_prices = {
-        "BTCUSDT": 66240.5,
-        "ETHUSDT": 3250.0,
-        "SOLUSDT": 148.2,
-    }
-    return mock_prices.get(symbol.upper(), 100.0)
+    """Lấy giá thị trường (hiện dùng MOCK_PRICES, thay bằng MEXC ticker API khi chạy thật)"""
+    return MOCK_PRICES.get(symbol.upper(), 100.0)
 
 
 def is_in_cooldown(draft: dict) -> tuple[bool, int]:
-    """Kiểm tra cặp coin có đang bị khóa do cooldown sau SL không. Trả về (đang_khóa, số_phút_còn_lại)"""
+    """Kiểm tra cặp coin có đang bị khóa do cooldown sau SL không."""
     until_ts = draft.get("cooldown_until", 0)
     now = time.time()
     if until_ts > now:
@@ -62,7 +75,7 @@ def is_in_cooldown(draft: dict) -> tuple[bool, int]:
 
 
 def validate_draft_risk(draft: dict, mkt_price: float) -> list[str]:
-    """Kiểm tra tính hợp lý & độ lệch giá của cấu hình trước khi lưu"""
+    """Kiểm tra tính hợp lý & độ lệch giá của cấu hình trước khi lưu."""
     warnings = []
     buy_p = draft["buy_price"]
     sell_p = draft["sell_price"]
@@ -76,7 +89,6 @@ def validate_draft_risk(draft: dict, mkt_price: float) -> list[str]:
     if sell_p <= buy_p:
         warnings.append("Giá Bán (TP) đang thấp hơn hoặc bằng Giá Mua (Entry).")
 
-    # Cảnh báo nếu Entry lệch quá xa giá thị trường (> 15%)
     if mkt_price > 0:
         entry_drift_pct = abs((buy_p - mkt_price) / mkt_price) * 100
         if entry_drift_pct > 15.0:
@@ -97,29 +109,255 @@ def default_draft(symbol: str = "BTCUSDT") -> dict:
         "sl_percent": 5.0,
         "amount": 100.0,
         "active": True,
-        # --- Logic mở rộng ---
-        "order_state": "IDLE",          # IDLE | PENDING_BUY | IN_POSITION | CLOSING
-        "filled_qty": 0.0,              # Khối lượng thực tế đã khớp (hỗ trợ partial fill)
-        "avg_entry_price": 0.0,         # Giá khớp trung bình thực tế
+        # --- Trạng thái & logic mở rộng ---
+        "order_state": "IDLE",          # IDLE | IN_POSITION
+        "filled_qty": 0.0,              # Khối lượng coin thực tế đang nắm giữ
+        "avg_entry_price": 0.0,         # Giá mua trung bình thực tế
         "max_slippage_pct": DEFAULT_SLIPPAGE_PCT,
         "cooldown_minutes": DEFAULT_COOLDOWN_MIN,
-        "cooldown_until": 0,            # Timestamp hết cooldown
+        "cooldown_until": 0,
         "breakeven_trigger_pct": DEFAULT_BE_TRIGGER_PCT,
-        "breakeven_moved": False,       # Đã dời SL về hòa vốn chưa
+        "breakeven_moved": False,
         "partial_tp_pct": DEFAULT_PARTIAL_TP_PCT,
         "partial_tp_ratio": DEFAULT_PARTIAL_RATIO,
         "partial_tp_done": False,
     }
 
 
+def get_effective_sl_price(cfg: dict) -> float:
+    """Tính mức giá SL hiện tại (có tính đến Break-Even nếu đã kích hoạt)."""
+    ref_price = cfg["avg_entry_price"] if cfg["avg_entry_price"] > 0 else cfg["buy_price"]
+    base_sl = ref_price * (1 - cfg["sl_percent"] / 100)
+    if cfg.get("breakeven_moved") and cfg["avg_entry_price"] > 0:
+        be_price = cfg["avg_entry_price"] * (1 + FEE_BUFFER_PCT / 100)
+        return round(max(base_sl, be_price), 6)
+    return round(base_sl, 6)
+
+
 # =====================================================================
-# 2. HÀM RENDER GIAO DIỆN (UI BUILDERS)
+# 2. ENGINE QUÉT GIÁ & XỬ LÝ VÒNG ĐỜI LỆNH
+# =====================================================================
+async def process_symbol_tick(user_id: int, symbol: str, cfg: dict, bot):
+    """Xử lý 1 chu kỳ giá cho một cặp của một user."""
+    lock = get_symbol_lock(user_id, symbol)
+    async with lock:
+        if not cfg.get("active", False):
+            return
+
+        in_cd, _ = is_in_cooldown(cfg)
+        if in_cd:
+            return
+
+        risk = get_risk_state(user_id)
+        if risk["circuit_breaker"]:
+            cfg["active"] = False
+            return
+
+        mkt = get_market_price(symbol)
+        state = cfg.get("order_state", "IDLE")
+
+        # --- TRẠNG THÁI 1: CHỜ VÀO LỆNH MUA ---
+        if state == "IDLE":
+            entry = cfg["buy_price"]
+            # Kích hoạt mua khi giá thị trường giảm về <= buy_price
+            if mkt <= entry:
+                slippage_pct = ((entry - mkt) / entry) * 100 if entry > 0 else 0.0
+                max_slip = cfg.get("max_slippage_pct", DEFAULT_SLIPPAGE_PCT)
+                if slippage_pct > max_slip:
+                    logging.info(
+                        f"[{symbol}] Bỏ qua mua do trượt giá {slippage_pct:.2f}% > {max_slip}%"
+                    )
+                    return
+
+                # Mô phỏng khớp từng phần (70% lần đầu, 30% lần kế tiếp; hoặc khớp đủ nếu vốn nhỏ)
+                total_target_qty = cfg["amount"] / mkt if mkt > 0 else 0.0
+                if total_target_qty <= 0:
+                    return
+
+                if cfg.get("filled_qty", 0.0) <= 0:
+                    fill_ratio = 0.7 if cfg["amount"] >= 20 else 1.0
+                    added_qty = total_target_qty * fill_ratio
+                    cfg["filled_qty"] = added_qty
+                    cfg["avg_entry_price"] = mkt
+                    cfg["breakeven_moved"] = False
+                    cfg["partial_tp_done"] = False
+
+                    if fill_ratio < 1.0:
+                        await bot.send_message(
+                            chat_id=user_id,
+                            text=(
+                                f"⏳ <b>KHỚP LỆNH TỪNG PHẦN: <code>{symbol}</code></b>\n"
+                                f"• Giá khớp: <code>{mkt}</code> | Đã khớp: <code>{fill_ratio*100:.0f}%</code>\n"
+                                f"• Khối lượng hiện tại: <code>{cfg['filled_qty']:.6f}</code>"
+                            ),
+                            parse_mode="HTML",
+                        )
+                    else:
+                        cfg["order_state"] = "IN_POSITION"
+                        await bot.send_message(
+                            chat_id=user_id,
+                            text=(
+                                f"🟢 <b>ĐÃ VÀO LỆNH MUA: <code>{symbol}</code></b>\n"
+                                f"• Giá khớp (Entry): <code>{mkt}</code>\n"
+                                f"• Khối lượng: <code>{cfg['filled_qty']:.6f}</code> (~<code>{cfg['amount']} USDT</code>)\n"
+                                f"• TP: <code>{cfg['sell_price']}</code> | SL: <code>{get_effective_sl_price(cfg)}</code>"
+                            ),
+                            parse_mode="HTML",
+                        )
+                else:
+                    # Hoàn tất phần còn lại của lệnh mua
+                    remaining_qty = max(0.0, total_target_qty - cfg["filled_qty"])
+                    prev_qty = cfg["filled_qty"]
+                    prev_avg = cfg["avg_entry_price"] or mkt
+                    new_total_qty = prev_qty + remaining_qty
+                    cfg["avg_entry_price"] = (
+                        (prev_qty * prev_avg) + (remaining_qty * mkt)
+                    ) / new_total_qty
+                    cfg["filled_qty"] = new_total_qty
+                    cfg["order_state"] = "IN_POSITION"
+
+                    await bot.send_message(
+                        chat_id=user_id,
+                        text=(
+                            f"🟢 <b>ĐÃ KHỚP ĐỦ LỆNH MUA: <code>{symbol}</code></b>\n"
+                            f"• Giá TB (Avg Entry): <code>{cfg['avg_entry_price']:.4f}</code>\n"
+                            f"• Tổng khối lượng: <code>{cfg['filled_qty']:.6f}</code>"
+                        ),
+                        parse_mode="HTML",
+                    )
+
+        # --- TRẠNG THÁI 2: ĐANG GIỮ VỊ THẾ (IN_POSITION) ---
+        elif state == "IN_POSITION":
+            avg_entry = cfg["avg_entry_price"] or cfg["buy_price"]
+            qty = cfg.get("filled_qty", 0.0)
+            if qty <= 0 or avg_entry <= 0:
+                cfg["order_state"] = "IDLE"
+                return
+
+            pnl_pct = ((mkt - avg_entry) / avg_entry) * 100
+            sl_price = get_effective_sl_price(cfg)
+            tp_price = cfg["sell_price"]
+
+            # 2a. Kiểm tra Cắt lỗ (SL)
+            if mkt <= sl_price:
+                sold_value = qty * mkt
+                cfg["filled_qty"] = 0.0
+                cfg["avg_entry_price"] = 0.0
+                cfg["order_state"] = "IDLE"
+                cfg["breakeven_moved"] = False
+                cfg["partial_tp_done"] = False
+
+                # Kích hoạt Cooldown & tắt tự động cặp này
+                cd_min = cfg.get("cooldown_minutes", DEFAULT_COOLDOWN_MIN)
+                cfg["cooldown_until"] = time.time() + cd_min * 60
+                cfg["active"] = False
+
+                # Cập nhật chuỗi thua liên tiếp & Circuit Breaker
+                risk["consecutive_sl"] += 1
+                cb_triggered = False
+                if risk["consecutive_sl"] >= MAX_CONSECUTIVE_SL:
+                    risk["circuit_breaker"] = True
+                    cb_triggered = True
+                    for _, other_cfg in USER_CONFIGS.get(user_id, {}).items():
+                        other_cfg["active"] = False
+
+                msg = (
+                    f"🔴 <b>KÍCH HOẠT CẮT LỖ (SL): <code>{symbol}</code></b>\n"
+                    f"• Giá cắt lỗ: <code>{mkt}</code> (Mốc SL: <code>{sl_price}</code>)\n"
+                    f"• Lãi/Lỗ lệnh: <code>{pnl_pct:+.2f}%</code> (~<code>{sold_value:.2f} USDT</code>)\n"
+                    f"• Cooldown cặp: <code>{cd_min} phút</code> (Đã tắt tự động cặp này)\n"
+                    f"• Chuỗi SL liên tiếp: <code>{risk['consecutive_sl']}/{MAX_CONSECUTIVE_SL}</code>"
+                )
+                if cb_triggered:
+                    msg += (
+                        "\n\n🚨 <b>CIRCUIT BREAKER ĐÃ BẬT!</b>\n"
+                        "Đã đạt ngưỡng SL thua liên tiếp. Toàn bộ cấu hình tự động đã được tạm dừng."
+                    )
+                await bot.send_message(chat_id=user_id, text=msg, parse_mode="HTML")
+                return
+
+            # 2b. Kiểm tra Chốt lời toàn bộ (TP chính)
+            if mkt >= tp_price:
+                sold_value = qty * mkt
+                cfg["filled_qty"] = 0.0
+                cfg["avg_entry_price"] = 0.0
+                cfg["order_state"] = "IDLE"
+                cfg["breakeven_moved"] = False
+                cfg["partial_tp_done"] = False
+                risk["consecutive_sl"] = 0
+
+                await bot.send_message(
+                    chat_id=user_id,
+                    text=(
+                        f"💰 <b>CHỐT LỜI THÀNH CÔNG (TP): <code>{symbol}</code></b>\n"
+                        f"• Giá bán: <code>{mkt}</code> (Mục tiêu: <code>{tp_price}</code>)\n"
+                        f"• Lãi ước tính: <code>{pnl_pct:+.2f}%</code> (~<code>{sold_value:.2f} USDT</code>)"
+                    ),
+                    parse_mode="HTML",
+                )
+                return
+
+            # 2c. Kiểm tra Chốt lời từng phần (Partial TP)
+            ptp_pct = cfg.get("partial_tp_pct", 0.0)
+            ptp_ratio = cfg.get("partial_tp_ratio", 0.0)
+            if ptp_pct > 0 and ptp_ratio > 0 and not cfg.get("partial_tp_done", False):
+                if pnl_pct >= ptp_pct:
+                    part_qty = qty * (ptp_ratio / 100.0)
+                    rem_qty = max(0.0, qty - part_qty)
+                    cfg["filled_qty"] = rem_qty
+                    cfg["partial_tp_done"] = True
+                    risk["consecutive_sl"] = 0
+
+                    await bot.send_message(
+                        chat_id=user_id,
+                        text=(
+                            f"✂️ <b>CHỐT LỜI TỪNG PHẦN (TP1): <code>{symbol}</code></b>\n"
+                            f"• Giá bán: <code>{mkt}</code> (Lãi: <code>{pnl_pct:+.2f}%</code>)\n"
+                            f"• Đã chốt: <code>{ptp_ratio:.0f}%</code> (<code>{part_qty:.6f}</code>)\n"
+                            f"• Còn giữ: <code>{rem_qty:.6f}</code> hướng tới TP <code>{tp_price}</code>"
+                        ),
+                        parse_mode="HTML",
+                    )
+
+            # 2d. Kiểm tra Dời SL về hòa vốn (Break-Even)
+            be_pct = cfg.get("breakeven_trigger_pct", 0.0)
+            if be_pct > 0 and not cfg.get("breakeven_moved", False):
+                if pnl_pct >= be_pct:
+                    cfg["breakeven_moved"] = True
+                    new_sl = get_effective_sl_price(cfg)
+                    await bot.send_message(
+                        chat_id=user_id,
+                        text=(
+                            f"🛡️ <b>DỜI SL VỀ HÒA VỐN: <code>{symbol}</code></b>\n"
+                            f"• Giá hiện tại: <code>{mkt}</code> (Lãi: <code>{pnl_pct:+.2f}%</code>)\n"
+                            f"• SL mới: <code>{new_sl}</code>"
+                        ),
+                        parse_mode="HTML",
+                    )
+
+
+async def engine_loop(context: ContextTypes.DEFAULT_TYPE):
+    """Vòng lặp chạy ngầm qua JobQueue."""
+    for user_id, pairs in list(USER_CONFIGS.items()):
+        for symbol, cfg in list(pairs.items()):
+            try:
+                await process_symbol_tick(user_id, symbol, cfg, context.bot)
+            except Exception as exc:
+                logging.exception(f"Lỗi engine cho user={user_id}, symbol={symbol}: {exc}")
+
+
+# =====================================================================
+# 3. HÀM RENDER GIAO DIỆN (UI BUILDERS)
 # =====================================================================
 def build_dashboard_view(user_id: int):
-    """Tạo nội dung & bàn phím cho Màn hình chính '🎯 Cài giá'"""
+    """Tạo nội dung & bàn phím cho Màn hình chính '🎯 Cài giá'."""
     configs = USER_CONFIGS.get(user_id, {})
     risk = get_risk_state(user_id)
-    cb_badge = "🚨 Circuit Breaker BẬT" if risk["circuit_breaker"] else f"🛡️ SL thua liên tiếp: {risk['consecutive_sl']}/{MAX_CONSECUTIVE_SL}"
+    cb_badge = (
+        "🚨 Circuit Breaker BẬT"
+        if risk["circuit_breaker"]
+        else f"🛡️ SL thua liên tiếp: {risk['consecutive_sl']}/{MAX_CONSECUTIVE_SL}"
+    )
 
     if not configs:
         text = (
@@ -146,10 +384,19 @@ def build_dashboard_view(user_id: int):
         else:
             status_icon = "🟢" if data["active"] else "⏸️"
 
+        pos_info = ""
+        if data.get("order_state") == "IN_POSITION":
+            pos_info = (
+                f"• Đang giữ: <code>{data.get('filled_qty', 0):.6f}</code> "
+                f"@ <code>{data.get('avg_entry_price', 0):.4f}</code> | "
+                f"SL hiện tại: <code>{get_effective_sl_price(data)}</code>\n"
+            )
+
         lines.append(
             f"<b>{idx}. {symbol}</b> {status_icon} [<code>{data.get('order_state', 'IDLE')}</code>]\n"
             f"• Mua: <code>{data['buy_price']}</code> | Bán: <code>{data['sell_price']}</code>\n"
             f"• Vốn: <code>{data['amount']} USDT</code> | SL: <code>{data['sl_percent']}%</code>\n"
+            f"{pos_info}"
             f"• BE: <code>+{data.get('breakeven_trigger_pct', 0)}%</code> | "
             f"TP1: <code>+{data.get('partial_tp_pct', 0)}% ({data.get('partial_tp_ratio', 0)}%)</code>\n"
         )
@@ -171,13 +418,13 @@ def build_dashboard_view(user_id: int):
 
 
 def build_editor_view(draft: dict, is_new: bool = False, warnings: list[str] | None = None):
-    """Tạo nội dung & bàn phím cho Thẻ Thêm / Sửa chi tiết"""
+    """Tạo nội dung & bàn phím cho Thẻ Thêm / Sửa chi tiết."""
     symbol = draft["symbol"]
     mkt_price = get_market_price(symbol)
 
     buy_diff = ((draft["buy_price"] - mkt_price) / mkt_price) * 100 if mkt_price else 0.0
     sell_diff = ((draft["sell_price"] - draft["buy_price"]) / draft["buy_price"]) * 100 if draft["buy_price"] else 0.0
-    sl_price = round(draft["buy_price"] * (1 - draft["sl_percent"] / 100), 4)
+    sl_price = get_effective_sl_price(draft)
 
     in_cd, rem_min = is_in_cooldown(draft)
     if in_cd:
@@ -256,17 +503,52 @@ def build_editor_view(draft: dict, is_new: bool = False, warnings: list[str] | N
 
 
 # =====================================================================
-# 3. XỬ LÝ SỰ KIỆN & TƯƠNG TÁC (HANDLERS)
+# 4. XỬ LÝ SỰ KIỆN & TƯƠNG TÁC (HANDLERS)
 # =====================================================================
 async def cmd_price_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Mở màn hình chính khi bấm nút '🎯 Cài giá' hoặc gõ /caigia"""
+    """Mở màn hình chính khi bấm nút '🎯 Cài giá' hoặc gõ /caigia."""
     user_id = update.effective_user.id
     text, markup = build_dashboard_view(user_id)
     await update.message.reply_text(text, reply_markup=markup, parse_mode="HTML")
 
 
+async def cmd_sim_price(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Lệnh test giả lập giá: /sim_price BTCUSDT 64800 hoặc /sim_price reset"""
+    args = context.args or []
+    if not args:
+        await update.message.reply_text(
+            "Dùng: <code>/sim_price BTCUSDT 64800</code> hoặc <code>/sim_price reset</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    if args[0].lower() == "reset":
+        MOCK_PRICES.update({"BTCUSDT": 66240.5, "ETHUSDT": 3250.0, "SOLUSDT": 148.2})
+        await update.message.reply_text("✅ Đã reset giá giả lập về mặc định.")
+        return
+
+    if len(args) < 2:
+        await update.message.reply_text("⚠️ Thiếu giá. VD: <code>/sim_price BTCUSDT 64800</code>", parse_mode="HTML")
+        return
+
+    sym = args[0].upper()
+    try:
+        price = float(args[1])
+        if price <= 0:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text("⚠️ Giá không hợp lệ.")
+        return
+
+    MOCK_PRICES[sym] = price
+    await update.message.reply_text(
+        f"💹 Đã cập nhật giá giả lập <code>{sym}</code> = <code>{price}</code>",
+        parse_mode="HTML",
+    )
+
+
 async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Điều hướng toàn bộ nút bấm Inline"""
+    """Điều hướng toàn bộ nút bấm Inline."""
     query = update.callback_query
     await query.answer()
     user_id = query.from_user.id
@@ -367,7 +649,6 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text(text, reply_markup=markup, parse_mode="HTML")
             return
 
-        # Reset cờ vị thế nếu sửa lại mức giá cấu hình khi đang IDLE
         if draft.get("order_state") == "IDLE":
             draft["breakeven_moved"] = False
             draft["partial_tp_done"] = False
@@ -415,7 +696,7 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Nhận giá trị người dùng nhập, dọn dẹp tin nhắn và cập nhật lại Thẻ"""
+    """Nhận giá trị người dùng nhập, dọn dẹp tin nhắn và cập nhật lại Thẻ."""
     field = context.user_data.get("editing_field")
     if not field:
         return
@@ -534,13 +815,24 @@ def main():
     )
     app = Application.builder().token(TOKEN).build()
 
+    # Lệnh & nút menu
     app.add_handler(CommandHandler("caigia", cmd_price_menu))
+    app.add_handler(CommandHandler("sim_price", cmd_sim_price))
     app.add_handler(MessageHandler(filters.Regex("^🎯 Cài giá$"), cmd_price_menu))
 
+    # Inline callback & nhập liệu
     app.add_handler(CallbackQueryHandler(handle_callbacks))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_input))
 
-    print("Bot đang chạy...")
+    # Khởi chạy vòng lặp quét giá nền
+    if app.job_queue:
+        app.job_queue.run_repeating(
+            engine_loop, interval=ENGINE_INTERVAL_SEC, first=2, name="autotrade_engine"
+        )
+    else:
+        logging.warning("JobQueue chưa được cài (`python-telegram-bot[job-queue]`).")
+
+    print("Bot & Engine đang chạy...")
     app.run_polling()
 
 
