@@ -7,7 +7,7 @@ def secret():
 
 def send(chat, message):
     url = "https://api.telegram.org/bot" + os.environ["TELEGRAM_BOT_TOKEN"] + "/sendMessage"
-    req = urllib.request.Request(url, data=json.dumps({"chat_id":chat,"text":message}).encode(), headers={"Content-Type":"application/json"})
+    req = urllib.request.Request(url, data=json.dumps({"chat_id":chat,"text":message,"reply_markup":{"keyboard":[["/account","/balance"],["/pnl","/history"],["/favorites","/settings"],["/help","/status"]],"resize_keyboard":True}}).encode(), headers={"Content-Type":"application/json"})
     with urllib.request.urlopen(req, timeout=8) as r:
         r.read()
 
@@ -53,6 +53,14 @@ def command(chat, text):
         if not rows:
             return "Chưa có phiên mô phỏng cá nhân."
         return "10 phiên gần nhất:\n"+"\n".join(str(x["id"])+": "+str(x["net_pnl"]) for x in rows)
+    if cmd in ("/favorites","/settings"):
+        uid = account(chat)
+        if cmd == "/favorites":
+            rows = db("favorite_symbols",{"user_id":"eq."+str(uid),"select":"symbol","limit":"100"})
+            return "Danh sách yêu thích:\n"+"\n".join(x["symbol"] for x in rows) if rows else "Chưa có mục yêu thích."
+        db("user_settings",row={"user_id":uid})
+        rows = db("user_settings",{"user_id":"eq."+str(uid),"select":"language,notifications"})
+        return "Cài đặt cá nhân: "+str(rows[0]["language"])+" | Thông báo: "+str(rows[0]["notifications"])
     return "Dùng /help để xem chức năng mô phỏng."
 
 class handler(BaseHTTPRequestHandler):
