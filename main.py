@@ -1364,27 +1364,23 @@ async def on_post_shutdown(application: Application):
     await SESSION_TRACKER.end_session(status="STOPPED")
 
 
+
 def main():
     TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 
-if not TOKEN:
-    raise RuntimeError(
-        "Missing TELEGRAM_BOT_TOKEN"
-    )
+    if not TOKEN:
+        raise RuntimeError("Missing TELEGRAM_BOT_TOKEN")
 
-if ":" not in TOKEN:
-    raise RuntimeError(
-        "Invalid TELEGRAM_BOT_TOKEN format"
-    )
+    if ":" not in TOKEN:
+        raise RuntimeError("Invalid Telegram token format")
 
-bot_id, secret = TOKEN.split(":", 1)
+    bot_id, secret = TOKEN.split(":", 1)
 
-if not bot_id.isdigit() or not secret:
-    raise RuntimeError(
-        "Invalid Telegram token"
-    )
+    if not bot_id.isdigit() or not secret:
+        raise RuntimeError("Invalid Telegram token")
 
-logging.info("Telegram token loaded successfully")
+    logging.info("Telegram token loaded")
+
     app = (
         Application.builder()
         .token(TOKEN)
@@ -1393,27 +1389,42 @@ logging.info("Telegram token loaded successfully")
         .build()
     )
 
-    # Lệnh & nút menu
+    app.add_handler(CommandHandler("start", cmd_price_menu))
     app.add_handler(CommandHandler("caigia", cmd_price_menu))
     app.add_handler(CommandHandler("thongke", cmd_session_stats))
     app.add_handler(CommandHandler("sim_price", cmd_sim_price))
-    app.add_handler(MessageHandler(filters.Regex("^🎯 Cài giá$"), cmd_price_menu))
 
-    # Inline callback & nhập liệu
+    app.add_handler(
+        MessageHandler(
+            filters.Regex("^🎯 Cài giá$"),
+            cmd_price_menu
+        )
+    )
+
     app.add_handler(CallbackQueryHandler(handle_callbacks))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_input))
 
-    # Khởi chạy vòng lặp quét giá nền
+    app.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND,
+            handle_text_input
+        )
+    )
+
     if app.job_queue:
         app.job_queue.run_repeating(
-            engine_loop, interval=ENGINE_INTERVAL_SEC, first=2, name="autotrade_engine"
+            engine_loop,
+            interval=ENGINE_INTERVAL_SEC,
+            first=2,
+            name="simulation_engine"
         )
     else:
-        logging.warning("JobQueue chưa được cài (`python-telegram-bot[job-queue]`).")
+        logging.warning("JobQueue chưa được cài")
 
-    print(f"Bot & Engine đang chạy... Session ID: {SESSION_TRACKER.session_id}")
+    logging.info("Bot simulation started")
+
     app.run_polling()
 
 
 if __name__ == "__main__":
     main()
+
