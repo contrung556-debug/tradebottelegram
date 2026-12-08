@@ -1,14 +1,19 @@
 import asyncio
+from datetime import datetime, timezone
+import json
 import logging
 import os
 import time
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ForceReply
+import urllib.error
+import urllib.request
+import uuid
+from telegram import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
-    CommandHandler,
     CallbackQueryHandler,
-    MessageHandler,
+    CommandHandler,
     ContextTypes,
+    MessageHandler,
     filters,
 )
 
@@ -18,7 +23,7 @@ logging.basicConfig(
 )
 
 # =====================================================================
-# 1. CẤU HÌNH RỦI RO & DỮ LIỆU GIẢ LẬP
+# 1. CẤU HÌNH RỦI RO, SUPABASE & DỮ LIỆU GIẢ LẬP
 # =====================================================================
 ENGINE_INTERVAL_SEC = 5         # Chu kỳ quét giá (giây)
 MAX_CONSECUTIVE_SL = 3          # Circuit Breaker: thua liên tiếp N lệnh thì tạm dừng auto
@@ -27,7 +32,15 @@ DEFAULT_COOLDOWN_MIN = 30       # Thời gian nghỉ sau khi chạm SL (phút)
 DEFAULT_BE_TRIGGER_PCT = 3.5    # Lãi đạt bao nhiêu % thì dời SL về hòa vốn
 DEFAULT_PARTIAL_TP_PCT = 3.5    # Mốc chốt lời từng phần (%)
 DEFAULT_PARTIAL_RATIO = 50.0    # Tỷ lệ chốt lời từng phần (%)
-FEE_BUFFER_PCT = 0.2            # Buffer phí giao dịch khi tính hòa vốn (%)
+FEE_BUFFER_PCT = 0.2            # Buffer phí giao dịch (%)
+
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
+SUPABASE_KEY = (
+    os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+    or os.getenv("SUPABASE_ANON_KEY")
+    or os.getenv("SUPABASE_KEY")
+    or ""
+)
 
 USER_CONFIGS = {
     # user_id: { "BTCUSDT": {...} }
@@ -46,6 +59,272 @@ MOCK_PRICES = {
 SYMBOL_LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
 
 
+# =====================================================================
+# 2. SUPABASE SESSION & PNL TRACKER
+# =====================================================================
+def _supabase_request(
+    method: str,
+    table: str,
+    data: dict | list,
+    params: str = "",
+    prefer: str = "return=minimal",
+):
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        return
+    url = f"{SUPABASE_URL}/rest/v1/{table}"
+    if params:
+        url = f"{url}?{params}"
+    body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url=url,
+        data=body,
+        method=method,
+        headers={
+            "apikey": SUPABASE_KEY,
+            "Authorization": f"Bearer {SUPABASE_KEY}",
+            "Content-Type": "application/json",
+            "Prefer": prefer,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            resp.read()
+    except urllib.error.HTTPError as e:
+        logging.error(
+            f"Supabase HTTP {e.code} ({table}): {e.read().decode('utf-8', 'ignore')}"
+        )
+    except Exception as e:
+        logging.error(f"Supabase error ({table}): {e}")
+
+
+class SessionPnLTracker:
+    """Theo dõi PnL từng phiên & từng cặp giao dịch, đồng bộ tự động lên Supabase."""
+
+    def __init__(self, mode: str = "MOCK"):
+        self.session_id = str(uuid.uuid4())
+        self.started_at = datetime.now(timezone.utc)
+        self.mode = mode
+        self._enabled = bool(SUPABASE_URL and SUPABASE_KEY)
+        # pair_stats[(user_id, symbol)] = {...}
+        self.pair_stats: dict[tuple[int, str], dict] = {}
+        # recent_trades[user_id] = [ {...}, ... ]
+        self.recent_trades: dict[int, list[dict]] = {}
+
+    def _get_pair_stat(self, user_id: int, symbol: str) -> dict:
+        key = (user_id, symbol.upper())
+        if key not in self.pair_stats:
+            self.pair_stats[key] = {
+                "user_id": user_id,
+                "symbol": symbol.upper(),
+                "trades_count": 0,
+                "win_count": 0,
+                "loss_count": 0,
+                "buy_volume_usdt": 0.0,
+                "sell_volume_usdt": 0.0,
+                "realized_pnl_usdt": 0.0,
+                "realized_pnl_pct": 0.0,
+                "best_trade_usdt": 0.0,
+                "worst_trade_usdt": 0.0,
+            }
+        return self.pair_stats[key]
+
+    def record_buy_volume(self, user_id: int, symbol: str, usdt_amount: float):
+        st = self._get_pair_stat(user_id, symbol)
+        st["buy_volume_usdt"] = round(st["buy_volume_usdt"] + usdt_amount, 6)
+
+    def record_closed_trade(
+        self,
+        user_id: int,
+        symbol: str,
+        trade_type: str,
+        entry_price: float,
+        exit_price: float,
+        qty: float,
+        pnl_usdt: float,
+        pnl_pct: float,
+        is_final_close: bool = True,
+    ) -> dict:
+        st = self._get_pair_stat(user_id, symbol)
+        sell_val = qty * exit_price
+        st["sell_volume_usdt"] = round(st["sell_volume_usdt"] + sell_val, 6)
+        st["realized_pnl_usdt"] = round(st["realized_pnl_usdt"] + pnl_usdt, 6)
+
+        if st["buy_volume_usdt"] > 0:
+            st["realized_pnl_pct"] = round(
+                (st["realized_pnl_usdt"] / st["buy_volume_usdt"]) * 100, 4
+            )
+
+        if is_final_close:
+            st["trades_count"] += 1
+            if pnl_usdt >= 0:
+                st["win_count"] += 1
+            else:
+                st["loss_count"] += 1
+
+        if st["trades_count"] == 1 and is_final_close:
+            st["best_trade_usdt"] = round(pnl_usdt, 6)
+            st["worst_trade_usdt"] = round(pnl_usdt, 6)
+        else:
+            st["best_trade_usdt"] = round(max(st["best_trade_usdt"], pnl_usdt), 6)
+            st["worst_trade_usdt"] = round(min(st["worst_trade_usdt"], pnl_usdt), 6)
+
+        trade_item = {
+            "time": datetime.now(timezone.utc).strftime("%H:%M:%S"),
+            "symbol": symbol.upper(),
+            "type": trade_type,
+            "entry": round(entry_price, 6),
+            "exit": round(exit_price, 6),
+            "qty": round(qty, 6),
+            "pnl_usdt": round(pnl_usdt, 4),
+            "pnl_pct": round(pnl_pct, 2),
+        }
+        user_logs = self.recent_trades.setdefault(user_id, [])
+        user_logs.insert(0, trade_item)
+        if len(user_logs) > 15:
+            user_logs.pop()
+
+        return st
+
+    def get_user_summary(self, user_id: int) -> dict:
+        items = [
+            v for (uid, _), v in self.pair_stats.items() if uid == user_id
+        ]
+        total_pnl = sum(i["realized_pnl_usdt"] for i in items)
+        total_trades = sum(i["trades_count"] for i in items)
+        win_trades = sum(i["win_count"] for i in items)
+        loss_trades = sum(i["loss_count"] for i in items)
+        total_buy_vol = sum(i["buy_volume_usdt"] for i in items)
+        win_rate = (win_trades / total_trades * 100) if total_trades > 0 else 0.0
+        roi_pct = (total_pnl / total_buy_vol * 100) if total_buy_vol > 0 else 0.0
+        return {
+            "session_id": self.session_id,
+            "started_at": self.started_at,
+            "total_pnl_usdt": round(total_pnl, 4),
+            "roi_pct": round(roi_pct, 2),
+            "total_trades": total_trades,
+            "win_trades": win_trades,
+            "loss_trades": loss_trades,
+            "win_rate": round(win_rate, 1),
+            "total_buy_vol": round(total_buy_vol, 2),
+            "pairs": sorted(items, key=lambda x: x["realized_pnl_usdt"], reverse=True),
+            "recent_trades": self.recent_trades.get(user_id, [])[:5],
+        }
+
+    def _build_global_session_payload(self) -> dict:
+        all_items = list(self.pair_stats.values())
+        total_pnl = round(sum(i["realized_pnl_usdt"] for i in all_items), 6)
+        total_trades = sum(i["trades_count"] for i in all_items)
+        win_trades = sum(i["win_count"] for i in all_items)
+        loss_trades = sum(i["loss_count"] for i in all_items)
+        pairs_summary = {}
+        for i in all_items:
+            key = f"{i['user_id']}:{i['symbol']}"
+            pairs_summary[key] = i
+        return {
+            "total_pnl_usdt": total_pnl,
+            "total_trades": total_trades,
+            "win_trades": win_trades,
+            "loss_trades": loss_trades,
+            "pairs_summary": pairs_summary,
+        }
+
+    async def start_session(self):
+        if not self._enabled:
+            logging.warning("Chưa cấu hình SUPABASE_URL / SUPABASE_KEY — chạy thống kê PnL trên RAM.")
+            return
+        row = {
+            "session_id": self.session_id,
+            "started_at": self.started_at.isoformat(),
+            "status": "RUNNING",
+            "mode": self.mode,
+            "meta": {
+                "interval_sec": ENGINE_INTERVAL_SEC,
+                "max_consecutive_sl": MAX_CONSECUTIVE_SL,
+            },
+        }
+        await asyncio.to_thread(_supabase_request, "POST", "bot_sessions", row)
+
+    async def sync_pair_and_session(self, user_id: int, symbol: str):
+        if not self._enabled:
+            return
+        st = self._get_pair_stat(user_id, symbol)
+        pair_row = {
+            "session_id": self.session_id,
+            "user_id": st["user_id"],
+            "symbol": st["symbol"],
+            "trades_count": st["trades_count"],
+            "win_count": st["win_count"],
+            "loss_count": st["loss_count"],
+            "buy_volume_usdt": st["buy_volume_usdt"],
+            "sell_volume_usdt": st["sell_volume_usdt"],
+            "realized_pnl_usdt": st["realized_pnl_usdt"],
+            "realized_pnl_pct": st["realized_pnl_pct"],
+            "best_trade_usdt": st["best_trade_usdt"],
+            "worst_trade_usdt": st["worst_trade_usdt"],
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        await asyncio.to_thread(
+            _supabase_request,
+            "POST",
+            "bot_session_pair_stats",
+            pair_row,
+            "on_conflict=session_id,user_id,symbol",
+            "resolution=merge-duplicates,return=minimal",
+        )
+        session_patch = self._build_global_session_payload()
+        await asyncio.to_thread(
+            _supabase_request,
+            "PATCH",
+            "bot_sessions",
+            session_patch,
+            f"session_id=eq.{self.session_id}",
+        )
+
+    async def log_event(
+        self,
+        event_type: str,
+        user_id: int | None = None,
+        symbol: str | None = None,
+        market_price: float | None = None,
+        qty: float | None = None,
+        pnl_usdt: float | None = None,
+        pnl_pct: float | None = None,
+        payload: dict | None = None,
+    ):
+        if not self._enabled:
+            return
+        row = {
+            "session_id": self.session_id,
+            "user_id": user_id,
+            "symbol": symbol.upper() if symbol else None,
+            "event_type": event_type,
+            "market_price": market_price,
+            "qty": qty,
+            "pnl_usdt": pnl_usdt,
+            "pnl_pct": pnl_pct,
+            "payload": payload or {},
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        await asyncio.to_thread(_supabase_request, "POST", "bot_run_events", row)
+
+    async def end_session(self, status: str = "STOPPED"):
+        if not self._enabled:
+            return
+        patch = self._build_global_session_payload()
+        patch["ended_at"] = datetime.now(timezone.utc).isoformat()
+        patch["status"] = status
+        await asyncio.to_thread(
+            _supabase_request,
+            "PATCH",
+            "bot_sessions",
+            patch,
+            f"session_id=eq.{self.session_id}",
+        )
+
+
+SESSION_TRACKER = SessionPnLTracker(mode="MOCK")
+
+
 def get_symbol_lock(user_id: int, symbol: str) -> asyncio.Lock:
     key = (user_id, symbol.upper())
     if key not in SYMBOL_LOCKS:
@@ -60,12 +339,10 @@ def get_risk_state(user_id: int) -> dict:
 
 
 def get_market_price(symbol: str) -> float:
-    """Lấy giá thị trường (hiện dùng MOCK_PRICES, thay bằng MEXC ticker API khi chạy thật)"""
     return MOCK_PRICES.get(symbol.upper(), 100.0)
 
 
 def is_in_cooldown(draft: dict) -> tuple[bool, int]:
-    """Kiểm tra cặp coin có đang bị khóa do cooldown sau SL không."""
     until_ts = draft.get("cooldown_until", 0)
     now = time.time()
     if until_ts > now:
@@ -75,7 +352,6 @@ def is_in_cooldown(draft: dict) -> tuple[bool, int]:
 
 
 def validate_draft_risk(draft: dict, mkt_price: float) -> list[str]:
-    """Kiểm tra tính hợp lý & độ lệch giá của cấu hình trước khi lưu."""
     warnings = []
     buy_p = draft["buy_price"]
     sell_p = draft["sell_price"]
@@ -109,10 +385,10 @@ def default_draft(symbol: str = "BTCUSDT") -> dict:
         "sl_percent": 5.0,
         "amount": 100.0,
         "active": True,
-        # --- Trạng thái & logic mở rộng ---
-        "order_state": "IDLE",          # IDLE | IN_POSITION
-        "filled_qty": 0.0,              # Khối lượng coin thực tế đang nắm giữ
-        "avg_entry_price": 0.0,         # Giá mua trung bình thực tế
+        "order_state": "IDLE",
+        "filled_qty": 0.0,
+        "avg_entry_price": 0.0,
+        "cost_basis_usdt": 0.0,         # Tổng vốn USDT đã bỏ ra cho vị thế hiện tại
         "max_slippage_pct": DEFAULT_SLIPPAGE_PCT,
         "cooldown_minutes": DEFAULT_COOLDOWN_MIN,
         "cooldown_until": 0,
@@ -125,7 +401,6 @@ def default_draft(symbol: str = "BTCUSDT") -> dict:
 
 
 def get_effective_sl_price(cfg: dict) -> float:
-    """Tính mức giá SL hiện tại (có tính đến Break-Even nếu đã kích hoạt)."""
     ref_price = cfg["avg_entry_price"] if cfg["avg_entry_price"] > 0 else cfg["buy_price"]
     base_sl = ref_price * (1 - cfg["sl_percent"] / 100)
     if cfg.get("breakeven_moved") and cfg["avg_entry_price"] > 0:
@@ -135,10 +410,9 @@ def get_effective_sl_price(cfg: dict) -> float:
 
 
 # =====================================================================
-# 2. ENGINE QUÉT GIÁ & XỬ LÝ VÒNG ĐỜI LỆNH
+# 3. ENGINE QUÉT GIÁ & TÍNH PNL TỪNG LỆNH
 # =====================================================================
 async def process_symbol_tick(user_id: int, symbol: str, cfg: dict, bot):
-    """Xử lý 1 chu kỳ giá cho một cặp của một user."""
     lock = get_symbol_lock(user_id, symbol)
     async with lock:
         if not cfg.get("active", False):
@@ -175,12 +449,25 @@ async def process_symbol_tick(user_id: int, symbol: str, cfg: dict, bot):
                 if cfg.get("filled_qty", 0.0) <= 0:
                     fill_ratio = 0.7 if cfg["amount"] >= 20 else 1.0
                     added_qty = total_target_qty * fill_ratio
+                    spent_usdt = added_qty * mkt
                     cfg["filled_qty"] = added_qty
                     cfg["avg_entry_price"] = mkt
+                    cfg["cost_basis_usdt"] = spent_usdt
                     cfg["breakeven_moved"] = False
                     cfg["partial_tp_done"] = False
 
+                    SESSION_TRACKER.record_buy_volume(user_id, symbol, spent_usdt)
+                    await SESSION_TRACKER.sync_pair_and_session(user_id, symbol)
+
                     if fill_ratio < 1.0:
+                        await SESSION_TRACKER.log_event(
+                            "PARTIAL_FILL",
+                            user_id=user_id,
+                            symbol=symbol,
+                            market_price=mkt,
+                            qty=added_qty,
+                            payload={"fill_ratio": fill_ratio, "spent_usdt": round(spent_usdt, 4)},
+                        )
                         await bot.send_message(
                             chat_id=user_id,
                             text=(
@@ -192,18 +479,27 @@ async def process_symbol_tick(user_id: int, symbol: str, cfg: dict, bot):
                         )
                     else:
                         cfg["order_state"] = "IN_POSITION"
+                        await SESSION_TRACKER.log_event(
+                            "BUY_FILLED",
+                            user_id=user_id,
+                            symbol=symbol,
+                            market_price=mkt,
+                            qty=added_qty,
+                            payload={"spent_usdt": round(spent_usdt, 4)},
+                        )
                         await bot.send_message(
                             chat_id=user_id,
                             text=(
                                 f"🟢 <b>ĐÃ VÀO LỆNH MUA: <code>{symbol}</code></b>\n"
                                 f"• Giá khớp (Entry): <code>{mkt}</code>\n"
-                                f"• Khối lượng: <code>{cfg['filled_qty']:.6f}</code> (~<code>{cfg['amount']} USDT</code>)\n"
+                                f"• Khối lượng: <code>{cfg['filled_qty']:.6f}</code> (~<code>{spent_usdt:.2f} USDT</code>)\n"
                                 f"• TP: <code>{cfg['sell_price']}</code> | SL: <code>{get_effective_sl_price(cfg)}</code>"
                             ),
                             parse_mode="HTML",
                         )
                 else:
                     remaining_qty = max(0.0, total_target_qty - cfg["filled_qty"])
+                    spent_usdt = remaining_qty * mkt
                     prev_qty = cfg["filled_qty"]
                     prev_avg = cfg["avg_entry_price"] or mkt
                     new_total_qty = prev_qty + remaining_qty
@@ -211,8 +507,19 @@ async def process_symbol_tick(user_id: int, symbol: str, cfg: dict, bot):
                         (prev_qty * prev_avg) + (remaining_qty * mkt)
                     ) / new_total_qty
                     cfg["filled_qty"] = new_total_qty
+                    cfg["cost_basis_usdt"] = round(cfg.get("cost_basis_usdt", 0.0) + spent_usdt, 6)
                     cfg["order_state"] = "IN_POSITION"
 
+                    SESSION_TRACKER.record_buy_volume(user_id, symbol, spent_usdt)
+                    await SESSION_TRACKER.sync_pair_and_session(user_id, symbol)
+                    await SESSION_TRACKER.log_event(
+                        "BUY_FILLED_COMPLETE",
+                        user_id=user_id,
+                        symbol=symbol,
+                        market_price=mkt,
+                        qty=new_total_qty,
+                        payload={"avg_entry": round(cfg["avg_entry_price"], 6)},
+                    )
                     await bot.send_message(
                         chat_id=user_id,
                         text=(
@@ -238,8 +545,35 @@ async def process_symbol_tick(user_id: int, symbol: str, cfg: dict, bot):
             # 2a. Kiểm tra Cắt lỗ (SL)
             if mkt <= sl_price:
                 sold_value = qty * mkt
+                cost_basis = qty * avg_entry
+                pnl_usdt = sold_value - cost_basis
+
+                pair_stat = SESSION_TRACKER.record_closed_trade(
+                    user_id=user_id,
+                    symbol=symbol,
+                    trade_type="SL",
+                    entry_price=avg_entry,
+                    exit_price=mkt,
+                    qty=qty,
+                    pnl_usdt=pnl_usdt,
+                    pnl_pct=pnl_pct,
+                    is_final_close=True,
+                )
+                await SESSION_TRACKER.sync_pair_and_session(user_id, symbol)
+                await SESSION_TRACKER.log_event(
+                    "SL_HIT",
+                    user_id=user_id,
+                    symbol=symbol,
+                    market_price=mkt,
+                    qty=qty,
+                    pnl_usdt=round(pnl_usdt, 6),
+                    pnl_pct=round(pnl_pct, 4),
+                    payload={"sl_price": sl_price, "pair_pnl_usdt": pair_stat["realized_pnl_usdt"]},
+                )
+
                 cfg["filled_qty"] = 0.0
                 cfg["avg_entry_price"] = 0.0
+                cfg["cost_basis_usdt"] = 0.0
                 cfg["order_state"] = "IDLE"
                 cfg["breakeven_moved"] = False
                 cfg["partial_tp_done"] = False
@@ -255,13 +589,20 @@ async def process_symbol_tick(user_id: int, symbol: str, cfg: dict, bot):
                     cb_triggered = True
                     for _, other_cfg in USER_CONFIGS.get(user_id, {}).items():
                         other_cfg["active"] = False
+                    await SESSION_TRACKER.log_event(
+                        "CIRCUIT_BREAKER",
+                        user_id=user_id,
+                        symbol=symbol,
+                        market_price=mkt,
+                        payload={"consecutive_sl": risk["consecutive_sl"]},
+                    )
 
                 msg = (
                     f"🔴 <b>KÍCH HOẠT CẮT LỖ (SL): <code>{symbol}</code></b>\n"
                     f"• Giá cắt lỗ: <code>{mkt}</code> (Mốc SL: <code>{sl_price}</code>)\n"
-                    f"• Lãi/Lỗ lệnh: <code>{pnl_pct:+.2f}%</code> (~<code>{sold_value:.2f} USDT</code>)\n"
-                    f"• Cooldown cặp: <code>{cd_min} phút</code> (Đã tắt tự động cặp này)\n"
-                    f"• Chuỗi SL liên tiếp: <code>{risk['consecutive_sl']}/{MAX_CONSECUTIVE_SL}</code>"
+                    f"• PnL lệnh này: <code>{pnl_usdt:+.2f} USDT</code> (<code>{pnl_pct:+.2f}%</code>)\n"
+                    f"• Tổng PnL {symbol} phiên này: <code>{pair_stat['realized_pnl_usdt']:+.2f} USDT</code>\n"
+                    f"• Cooldown: <code>{cd_min} phút</code> | Chuỗi SL: <code>{risk['consecutive_sl']}/{MAX_CONSECUTIVE_SL}</code>"
                 )
                 if cb_triggered:
                     msg += (
@@ -274,8 +615,35 @@ async def process_symbol_tick(user_id: int, symbol: str, cfg: dict, bot):
             # 2b. Kiểm tra Chốt lời toàn bộ (TP chính)
             if mkt >= tp_price:
                 sold_value = qty * mkt
+                cost_basis = qty * avg_entry
+                pnl_usdt = sold_value - cost_basis
+
+                pair_stat = SESSION_TRACKER.record_closed_trade(
+                    user_id=user_id,
+                    symbol=symbol,
+                    trade_type="TP",
+                    entry_price=avg_entry,
+                    exit_price=mkt,
+                    qty=qty,
+                    pnl_usdt=pnl_usdt,
+                    pnl_pct=pnl_pct,
+                    is_final_close=True,
+                )
+                await SESSION_TRACKER.sync_pair_and_session(user_id, symbol)
+                await SESSION_TRACKER.log_event(
+                    "TP_HIT",
+                    user_id=user_id,
+                    symbol=symbol,
+                    market_price=mkt,
+                    qty=qty,
+                    pnl_usdt=round(pnl_usdt, 6),
+                    pnl_pct=round(pnl_pct, 4),
+                    payload={"tp_price": tp_price, "pair_pnl_usdt": pair_stat["realized_pnl_usdt"]},
+                )
+
                 cfg["filled_qty"] = 0.0
                 cfg["avg_entry_price"] = 0.0
+                cfg["cost_basis_usdt"] = 0.0
                 cfg["order_state"] = "IDLE"
                 cfg["breakeven_moved"] = False
                 cfg["partial_tp_done"] = False
@@ -286,7 +654,8 @@ async def process_symbol_tick(user_id: int, symbol: str, cfg: dict, bot):
                     text=(
                         f"💰 <b>CHỐT LỜI THÀNH CÔNG (TP): <code>{symbol}</code></b>\n"
                         f"• Giá bán: <code>{mkt}</code> (Mục tiêu: <code>{tp_price}</code>)\n"
-                        f"• Lãi ước tính: <code>{pnl_pct:+.2f}%</code> (~<code>{sold_value:.2f} USDT</code>)"
+                        f"• PnL lệnh này: <code>{pnl_usdt:+.2f} USDT</code> (<code>{pnl_pct:+.2f}%</code>)\n"
+                        f"• Tổng PnL {symbol} phiên này: <code>{pair_stat['realized_pnl_usdt']:+.2f} USDT</code>"
                     ),
                     parse_mode="HTML",
                 )
@@ -299,6 +668,31 @@ async def process_symbol_tick(user_id: int, symbol: str, cfg: dict, bot):
                 if pnl_pct >= ptp_pct:
                     part_qty = qty * (ptp_ratio / 100.0)
                     rem_qty = max(0.0, qty - part_qty)
+                    part_pnl_usdt = part_qty * (mkt - avg_entry)
+
+                    pair_stat = SESSION_TRACKER.record_closed_trade(
+                        user_id=user_id,
+                        symbol=symbol,
+                        trade_type="TP1",
+                        entry_price=avg_entry,
+                        exit_price=mkt,
+                        qty=part_qty,
+                        pnl_usdt=part_pnl_usdt,
+                        pnl_pct=pnl_pct,
+                        is_final_close=False,
+                    )
+                    await SESSION_TRACKER.sync_pair_and_session(user_id, symbol)
+                    await SESSION_TRACKER.log_event(
+                        "PARTIAL_TP",
+                        user_id=user_id,
+                        symbol=symbol,
+                        market_price=mkt,
+                        qty=part_qty,
+                        pnl_usdt=round(part_pnl_usdt, 6),
+                        pnl_pct=round(pnl_pct, 4),
+                        payload={"ratio": ptp_ratio, "rem_qty": rem_qty},
+                    )
+
                     cfg["filled_qty"] = rem_qty
                     cfg["partial_tp_done"] = True
                     risk["consecutive_sl"] = 0
@@ -307,9 +701,9 @@ async def process_symbol_tick(user_id: int, symbol: str, cfg: dict, bot):
                         chat_id=user_id,
                         text=(
                             f"✂️ <b>CHỐT LỜI TỪNG PHẦN (TP1): <code>{symbol}</code></b>\n"
-                            f"• Giá bán: <code>{mkt}</code> (Lãi: <code>{pnl_pct:+.2f}%</code>)\n"
-                            f"• Đã chốt: <code>{ptp_ratio:.0f}%</code> (<code>{part_qty:.6f}</code>)\n"
-                            f"• Còn giữ: <code>{rem_qty:.6f}</code> hướng tới TP <code>{tp_price}</code>"
+                            f"• Giá bán: <code>{mkt}</code> | Chốt: <code>{ptp_ratio:.0f}%</code>\n"
+                            f"• PnL phần chốt: <code>{part_pnl_usdt:+.2f} USDT</code> (<code>{pnl_pct:+.2f}%</code>)\n"
+                            f"• Tổng PnL {symbol} phiên này: <code>{pair_stat['realized_pnl_usdt']:+.2f} USDT</code>"
                         ),
                         parse_mode="HTML",
                     )
@@ -320,6 +714,14 @@ async def process_symbol_tick(user_id: int, symbol: str, cfg: dict, bot):
                 if pnl_pct >= be_pct:
                     cfg["breakeven_moved"] = True
                     new_sl = get_effective_sl_price(cfg)
+                    await SESSION_TRACKER.log_event(
+                        "BREAKEVEN",
+                        user_id=user_id,
+                        symbol=symbol,
+                        market_price=mkt,
+                        pnl_pct=round(pnl_pct, 4),
+                        payload={"new_sl": new_sl},
+                    )
                     await bot.send_message(
                         chat_id=user_id,
                         text=(
@@ -332,7 +734,6 @@ async def process_symbol_tick(user_id: int, symbol: str, cfg: dict, bot):
 
 
 async def engine_loop(context: ContextTypes.DEFAULT_TYPE):
-    """Vòng lặp chạy ngầm qua JobQueue."""
     for user_id, pairs in list(USER_CONFIGS.items()):
         for symbol, cfg in list(pairs.items()):
             try:
@@ -342,33 +743,93 @@ async def engine_loop(context: ContextTypes.DEFAULT_TYPE):
 
 
 # =====================================================================
-# 3. HÀM RENDER GIAO DIỆN (UI BUILDERS)
+# 4. HÀM RENDER GIAO DIỆN (UI BUILDERS)
 # =====================================================================
+def build_session_stats_view(user_id: int):
+    """Tạo màn hình thống kê PnL chi tiết của phiên chạy hiện tại & từng cặp."""
+    summary = SESSION_TRACKER.get_user_summary(user_id)
+    uptime_sec = int((datetime.now(timezone.utc) - summary["started_at"]).total_seconds())
+    mins, secs = divmod(uptime_sec, 60)
+    hours, mins = divmod(mins, 60)
+
+    pnl_icon = "🟢" if summary["total_pnl_usdt"] >= 0 else "🔴"
+    lines = [
+        "📊 <b>THỐNG KÊ PNL PHIÊN CHẠY HIỆN TẠI</b>",
+        f"• Phiên ID: <code>{summary['session_id'][:8]}...</code> | Chạy: <code>{hours:02d}:{mins:02d}:{secs:02d}</code>",
+        f"• {pnl_icon} <b>Tổng PnL phiên:</b> <code>{summary['total_pnl_usdt']:+.2f} USDT</code> (<code>{summary['roi_pct']:+.2f}%</code>)",
+        f"• Tổng lệnh chốt: <code>{summary['total_trades']}</code> "
+        f"(Thắng: <code>{summary['win_trades']}</code> | Thua: <code>{summary['loss_trades']}</code> | "
+        f"WinRate: <code>{summary['win_rate']}%</code>)",
+        f"• Tổng vốn đã khớp: <code>{summary['total_buy_vol']:.2f} USDT</code>\n",
+    ]
+
+    if not summary["pairs"]:
+        lines.append("<i>Chưa có giao dịch nào phát sinh trong phiên chạy này.</i>")
+    else:
+        lines.append("<b>Chi tiết từng cặp trong phiên:</b>")
+        for idx, p in enumerate(summary["pairs"], start=1):
+            p_icon = "🟢" if p["realized_pnl_usdt"] >= 0 else "🔴"
+            p_wr = (p["win_count"] / p["trades_count"] * 100) if p["trades_count"] > 0 else 0.0
+            lines.append(
+                f"{idx}. <b>{p['symbol']}</b> {p_icon} <code>{p['realized_pnl_usdt']:+.2f} USDT</code> "
+                f"(<code>{p['realized_pnl_pct']:+.2f}%</code>)\n"
+                f"   └ Lệnh: <code>{p['trades_count']}</code> (W:{p['win_count']}/L:{p['loss_count']}, WR:{p_wr:.0f}%) | "
+                f"Vol: <code>{p['buy_volume_usdt']:.1f}U</code>"
+            )
+
+    if summary["recent_trades"]:
+        lines.append("\n<b>5 lệnh chốt gần nhất:</b>")
+        for t in summary["recent_trades"]:
+            t_icon = "🟢" if t["pnl_usdt"] >= 0 else "🔴"
+            lines.append(
+                f"• [{t['time']}] <code>{t['symbol']}</code> ({t['type']}): "
+                f"{t_icon} <code>{t['pnl_usdt']:+.2f}U</code> (<code>{t['pnl_pct']:+.2f}%</code>)"
+            )
+
+    keyboard = [
+        [
+            InlineKeyboardButton("🔄 Cập nhật PnL", callback_data="stats_refresh"),
+            InlineKeyboardButton("⬅️ Về Cài giá", callback_data="cfg_back"),
+        ],
+        [InlineKeyboardButton("❌ Đóng", callback_data="cfg_close")],
+    ]
+    return "\n".join(lines), InlineKeyboardMarkup(keyboard)
+
+
 def build_dashboard_view(user_id: int):
     """Tạo nội dung & bàn phím cho Màn hình chính '🎯 Cài giá'."""
     configs = USER_CONFIGS.get(user_id, {})
     risk = get_risk_state(user_id)
+    summary = SESSION_TRACKER.get_user_summary(user_id)
+    pair_map = {p["symbol"]: p for p in summary["pairs"]}
+
     cb_badge = (
         "🚨 Circuit Breaker BẬT"
         if risk["circuit_breaker"]
         else f"🛡️ SL thua liên tiếp: {risk['consecutive_sl']}/{MAX_CONSECUTIVE_SL}"
     )
+    pnl_badge = f"💵 PnL phiên: <code>{summary['total_pnl_usdt']:+.2f} USDT</code> ({summary['win_trades']}W/{summary['loss_trades']}L)"
 
     if not configs:
         text = (
             "🎯 <b>QUẢN LÝ CẤU HÌNH GIÁ (MEXC)</b>\n"
-            f"Trạng thái: ⚪ Chưa có dữ liệu | {cb_badge}\n\n"
+            f"Trạng thái: ⚪ Chưa có dữ liệu | {cb_badge}\n"
+            f"{pnl_badge}\n\n"
             "<i>Chưa có cấu hình giao dịch nào. Bấm nút bên dưới để thêm mới.</i>"
         )
         keyboard = [
-            [InlineKeyboardButton("➕ Thêm cặp mới", callback_data="cfg_add_new")],
+            [
+                InlineKeyboardButton("➕ Thêm cặp mới", callback_data="cfg_add_new"),
+                InlineKeyboardButton("📊 Thống kê PnL", callback_data="cfg_stats"),
+            ],
             [InlineKeyboardButton("❌ Đóng", callback_data="cfg_close")],
         ]
         return text, InlineKeyboardMarkup(keyboard)
 
     lines = [
         "🎯 <b>QUẢN LÝ CẤU HÌNH GIÁ (MEXC)</b>",
-        f"Tổng số cặp: <code>{len(configs)}</code> | {cb_badge}\n",
+        f"Tổng cặp: <code>{len(configs)}</code> | {cb_badge}",
+        f"{pnl_badge}\n",
     ]
 
     edit_buttons = []
@@ -378,6 +839,14 @@ def build_dashboard_view(user_id: int):
             status_icon = f"⏳ ({rem_min}p)"
         else:
             status_icon = "🟢" if data["active"] else "⏸️"
+
+        p_stat = pair_map.get(symbol)
+        pnl_line = ""
+        if p_stat:
+            pnl_line = (
+                f"• PnL phiên: <code>{p_stat['realized_pnl_usdt']:+.2f} USDT</code> "
+                f"({p_stat['win_count']}W/{p_stat['loss_count']}L)\n"
+            )
 
         pos_info = ""
         if data.get("order_state") == "IN_POSITION":
@@ -392,14 +861,16 @@ def build_dashboard_view(user_id: int):
             f"• Mua: <code>{data['buy_price']}</code> | Bán: <code>{data['sell_price']}</code>\n"
             f"• Vốn: <code>{data['amount']} USDT</code> | SL: <code>{data['sl_percent']}%</code>\n"
             f"{pos_info}"
-            f"• BE: <code>+{data.get('breakeven_trigger_pct', 0)}%</code> | "
-            f"TP1: <code>+{data.get('partial_tp_pct', 0)}% ({data.get('partial_tp_ratio', 0)}%)</code>\n"
+            f"{pnl_line}"
         )
         edit_buttons.append(
             InlineKeyboardButton(f"✏️ Sửa {symbol}", callback_data=f"cfg_edit:{symbol}")
         )
 
-    keyboard = [[InlineKeyboardButton("➕ Thêm cặp mới", callback_data="cfg_add_new")]]
+    keyboard = [[
+        InlineKeyboardButton("➕ Thêm cặp mới", callback_data="cfg_add_new"),
+        InlineKeyboardButton("📊 Thống kê PnL", callback_data="cfg_stats"),
+    ]]
     for i in range(0, len(edit_buttons), 2):
         keyboard.append(edit_buttons[i : i + 2])
     if risk["circuit_breaker"]:
@@ -418,7 +889,6 @@ def build_editor_view(
     warnings: list[str] | None = None,
     quick_mode: str | None = None,
 ):
-    """Tạo nội dung & bàn phím cho Thẻ Thêm / Sửa chi tiết (tối ưu màn hình mobile)."""
     symbol = draft["symbol"]
     mkt_price = get_market_price(symbol)
 
@@ -451,7 +921,6 @@ def build_editor_view(
 
     keyboard = []
 
-    # Thanh chọn nhanh % khi bấm Sửa Giá Mua / Giá Bán
     if quick_mode == "buy_price":
         keyboard.append([
             InlineKeyboardButton("-1%", callback_data="qbuy:-1"),
@@ -518,18 +987,23 @@ def build_editor_view(
 
 
 # =====================================================================
-# 4. XỬ LÝ SỰ KIỆN & TƯƠNG TÁC (HANDLERS)
+# 5. XỬ LÝ SỰ KIỆN & TƯƠNG TÁC (HANDLERS)
 # =====================================================================
 async def cmd_price_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Mở màn hình chính khi bấm nút '🎯 Cài giá' hoặc gõ /caigia."""
     context.user_data["quick_mode"] = None
     user_id = update.effective_user.id
     text, markup = build_dashboard_view(user_id)
     await update.message.reply_text(text, reply_markup=markup, parse_mode="HTML")
 
 
+async def cmd_session_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Lệnh /thongke để xem nhanh PnL phiên chạy & từng cặp."""
+    user_id = update.effective_user.id
+    text, markup = build_session_stats_view(user_id)
+    await update.message.reply_text(text, reply_markup=markup, parse_mode="HTML")
+
+
 async def cmd_sim_price(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Lệnh test giả lập giá: /sim_price BTCUSDT 64800 hoặc /sim_price reset"""
     args = context.args or []
     if not args:
         await update.message.reply_text(
@@ -564,13 +1038,17 @@ async def cmd_sim_price(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Điều hướng toàn bộ nút bấm Inline."""
     query = update.callback_query
     await query.answer()
     user_id = query.from_user.id
     data = query.data
 
-    # Mở thanh chọn % nhanh cho Giá Mua / Giá Bán
+    if data in ("cfg_stats", "stats_refresh"):
+        context.user_data["quick_mode"] = None
+        text, markup = build_session_stats_view(user_id)
+        await query.edit_message_text(text, reply_markup=markup, parse_mode="HTML")
+        return
+
     if data.startswith("quick:"):
         mode = data.split(":")[1]
         cur_mode = context.user_data.get("quick_mode")
@@ -583,7 +1061,6 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(text, reply_markup=markup, parse_mode="HTML")
         return
 
-    # Chọn nhanh % Giá Mua so với giá thị trường
     if data.startswith("qbuy:"):
         pct = float(data.split(":")[1])
         draft = context.user_data["draft"]
@@ -594,7 +1071,6 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(text, reply_markup=markup, parse_mode="HTML")
         return
 
-    # Chọn nhanh % lãi Giá Bán tính theo Giá Mua
     if data.startswith("qsell:"):
         pct = float(data.split(":")[1])
         draft = context.user_data["draft"]
@@ -722,6 +1198,7 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             draft["partial_tp_done"] = False
             draft["filled_qty"] = 0.0
             draft["avg_entry_price"] = 0.0
+            draft["cost_basis_usdt"] = 0.0
 
         USER_CONFIGS.setdefault(user_id, {})[draft["symbol"]] = draft.copy()
         await query.answer(f"✅ Đã lưu cấu hình {draft['symbol']}!", show_alert=False)
@@ -765,7 +1242,6 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Nhận giá trị người dùng nhập, dọn dẹp tin nhắn và cập nhật lại Thẻ."""
     field = context.user_data.get("editing_field")
     if not field:
         return
@@ -876,6 +1352,18 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def on_post_init(application: Application):
+    await SESSION_TRACKER.start_session()
+    await SESSION_TRACKER.log_event(
+        "BOT_STARTED", payload={"session_id": SESSION_TRACKER.session_id}
+    )
+
+
+async def on_post_shutdown(application: Application):
+    await SESSION_TRACKER.log_event("BOT_STOPPED")
+    await SESSION_TRACKER.end_session(status="STOPPED")
+
+
 def main():
     TOKEN = (
         os.getenv("TELEGRAM_BOT_TOKEN")
@@ -883,10 +1371,17 @@ def main():
         or os.getenv("TELEGRAM_TOKEN")
         or os.getenv("TOKEN")
     )
-    app = Application.builder().token(TOKEN).build()
+    app = (
+        Application.builder()
+        .token(TOKEN)
+        .post_init(on_post_init)
+        .post_shutdown(on_post_shutdown)
+        .build()
+    )
 
     # Lệnh & nút menu
     app.add_handler(CommandHandler("caigia", cmd_price_menu))
+    app.add_handler(CommandHandler("thongke", cmd_session_stats))
     app.add_handler(CommandHandler("sim_price", cmd_sim_price))
     app.add_handler(MessageHandler(filters.Regex("^🎯 Cài giá$"), cmd_price_menu))
 
@@ -902,7 +1397,7 @@ def main():
     else:
         logging.warning("JobQueue chưa được cài (`python-telegram-bot[job-queue]`).")
 
-    print("Bot & Engine đang chạy...")
+    print(f"Bot & Engine đang chạy... Session ID: {SESSION_TRACKER.session_id}")
     app.run_polling()
 
 
