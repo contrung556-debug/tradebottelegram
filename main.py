@@ -432,6 +432,10 @@ def telegram_poll():
                         if action == "pset:add":
                             pending_price_flow[chat["id"]] = {"step": "symbol", "data": {}}
                             telegram_send("Nhập cặp coin cần cài giá (VD: BTCUSDT). Gửi /cancel để hủy.", chat["id"])
+                        elif action.startswith("pset:quick:"):
+                            sym = action[11:]
+                            pending_price_flow[chat["id"]] = {"step": "buy", "data": {"symbol": sym}}
+                            telegram_send(f"Đang set giá cho {sym}. Nhập giá mua:", chat["id"])
                         elif action.startswith("pset:del:"):
                             sym = action[9:]
                             deleted = delete_trade_price_setting(uid, sym)
@@ -478,6 +482,7 @@ def telegram_poll():
                                         [{"text": "⭐ Lưu", "callback_data": "fav:add:" + symbol}, {"text": "Bỏ lưu", "callback_data": "fav:remove:" + symbol}],
                                         [{"text": "⭐ Yêu thích", "callback_data": "fav:list"}],
                                         [{"text": "🔄 Cập nhật giá", "callback_data": "price:" + symbol}, {"text": "📊 Lịch sử 7 ngày", "callback_data": "history:" + symbol}],
+                                        [{"text": "🎯 Set giá " + symbol, "callback_data": "pset:quick:" + symbol}],
                                     ],
                                 )
                             except Exception:
@@ -510,70 +515,70 @@ def telegram_poll():
                         telegram_send("Đã hủy cài đặt giá.", chat_id)
                         continue
                     if command.startswith("/"):
-                        telegram_send("Đang cài giá. Nhập giá trị yêu cầu hoặc gửi /cancel để hủy.", chat_id)
-                        continue
-
-                    flow = pending_price_flow[chat_id]
-                    step = flow["step"]
-                    val = raw_text.strip()
-                    user_row = get_user_by_chat(chat_id)
-                    if not user_row:
+                        # Bấm nút menu hoặc gửi lệnh khác sẽ thoát luồng cài giá để chạy lệnh mới
                         pending_price_flow.pop(chat_id, None)
-                        telegram_send("Nhấn /start để đăng ký.", chat_id)
-                        continue
-                    uid = user_row["id"]
+                    else:
+                        flow = pending_price_flow[chat_id]
+                        step = flow["step"]
+                        val = raw_text.strip()
+                        user_row = get_user_by_chat(chat_id)
+                        if not user_row:
+                            pending_price_flow.pop(chat_id, None)
+                            telegram_send("Nhấn /start để đăng ký.", chat_id)
+                            continue
+                        uid = user_row["id"]
 
-                    if step == "symbol":
-                        sym = val.upper().replace("/", "")
-                        if not (sym.isascii() and sym.isalnum() and 3 <= len(sym) <= 25):
-                            telegram_send("Cặp không hợp lệ. Nhập lại (VD: BTCUSDT) hoặc /cancel:", chat_id)
+                        if step == "symbol":
+                            sym = val.upper().replace("/", "")
+                            if not (sym.isascii() and sym.isalnum() and 3 <= len(sym) <= 25):
+                                telegram_send("Cặp không hợp lệ. Nhập lại (VD: BTCUSDT) hoặc /cancel:", chat_id)
+                                continue
+                            flow["data"]["symbol"] = sym
+                            flow["step"] = "buy"
+                            telegram_send(f"Cặp {sym}. Nhập giá mua:", chat_id)
                             continue
-                        flow["data"]["symbol"] = sym
-                        flow["step"] = "buy"
-                        telegram_send(f"Cặp {sym}. Nhập giá mua:", chat_id)
-                        continue
-                    if step == "buy":
-                        try:
-                            buy_p = Decimal(val)
-                            if not (buy_p.is_finite() and buy_p > 0):
-                                raise ValueError()
-                        except Exception:
-                            telegram_send("Giá mua phải là số dương. Nhập lại hoặc /cancel:", chat_id)
+                        if step == "buy":
+                            try:
+                                buy_p = Decimal(val)
+                                if not (buy_p.is_finite() and buy_p > 0):
+                                    raise ValueError()
+                            except Exception:
+                                telegram_send("Giá mua phải là số dương. Nhập lại hoặc /cancel:", chat_id)
+                                continue
+                            flow["data"]["buy_price"] = buy_p
+                            flow["step"] = "sell"
+                            telegram_send("Nhập giá bán:", chat_id)
                             continue
-                        flow["data"]["buy_price"] = buy_p
-                        flow["step"] = "sell"
-                        telegram_send("Nhập giá bán:", chat_id)
-                        continue
-                    if step == "sell":
-                        try:
-                            sell_p = Decimal(val)
-                            if not (sell_p.is_finite() and sell_p > 0):
-                                raise ValueError()
-                        except Exception:
-                            telegram_send("Giá bán phải là số dương. Nhập lại hoặc /cancel:", chat_id)
+                        if step == "sell":
+                            try:
+                                sell_p = Decimal(val)
+                                if not (sell_p.is_finite() and sell_p > 0):
+                                    raise ValueError()
+                            except Exception:
+                                telegram_send("Giá bán phải là số dương. Nhập lại hoặc /cancel:", chat_id)
+                                continue
+                            flow["data"]["sell_price"] = sell_p
+                            flow["step"] = "qty"
+                            telegram_send("Nhập số lượng giao dịch (VD: 0.001):", chat_id)
                             continue
-                        flow["data"]["sell_price"] = sell_p
-                        flow["step"] = "qty"
-                        telegram_send("Nhập số lượng giao dịch (VD: 0.001):", chat_id)
-                        continue
-                    if step == "qty":
-                        try:
-                            qty_d = Decimal(val)
-                            if not (qty_d.is_finite() and qty_d > 0):
-                                raise ValueError()
-                        except Exception:
-                            telegram_send("Số lượng phải là số dương. Nhập lại hoặc /cancel:", chat_id)
+                        if step == "qty":
+                            try:
+                                qty_d = Decimal(val)
+                                if not (qty_d.is_finite() and qty_d > 0):
+                                    raise ValueError()
+                            except Exception:
+                                telegram_send("Số lượng phải là số dương. Nhập lại hoặc /cancel:", chat_id)
+                                continue
+                            pending_price_flow.pop(chat_id, None)
+                            mode_str, norm_sym = upsert_trade_price_setting(
+                                uid, flow["data"]["symbol"], flow["data"]["buy_price"], flow["data"]["sell_price"], qty_d
+                            )
+                            telegram_send(
+                                f"{'Đã cập nhật' if mode_str == 'updated' else 'Đã lưu'} {norm_sym}\nMua: {flow['data']['buy_price'].normalize()} | Bán: {flow['data']['sell_price'].normalize()} | SL: {qty_d.normalize()}",
+                                chat_id,
+                            )
+                            send_trade_price_menu(chat_id, uid)
                             continue
-                        pending_price_flow.pop(chat_id, None)
-                        mode_str, norm_sym = upsert_trade_price_setting(
-                            uid, flow["data"]["symbol"], flow["data"]["buy_price"], flow["data"]["sell_price"], qty_d
-                        )
-                        telegram_send(
-                            f"{'Đã cập nhật' if mode_str == 'updated' else 'Đã lưu'} {norm_sym}\nMua: {flow['data']['buy_price'].normalize()} | Bán: {flow['data']['sell_price'].normalize()} | SL: {qty_d.normalize()}",
-                            chat_id,
-                        )
-                        send_trade_price_menu(chat_id, uid)
-                        continue
 
                 if chat_id in pending_search:
                     pending_search.discard(chat_id)
