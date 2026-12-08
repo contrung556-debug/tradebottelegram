@@ -13,6 +13,7 @@ import urllib.parse
 import urllib.request
 
 MEXC_BASE_URL = "https://api.mexc.com"
+pending_price_flow = {}
 
 
 def db(table, query="", row=None, method=None, prefer=None):
@@ -42,7 +43,6 @@ def get_user_by_chat(chat_id):
 def account(chat):
     db("users", "?on_conflict=telegram_chat_id", {"telegram_chat_id": int(chat)})
     uid = db("users", f"?telegram_chat_id=eq.{int(chat)}&select=id")[0]["id"]
-    db("user_wallets", "?on_conflict=user_id", {"user_id": uid})
     db("user_settings", "?on_conflict=user_id", {"user_id": uid})
     return uid
 
@@ -62,7 +62,6 @@ def _keystream(secret: str, nonce: bytes, length: int) -> bytes:
 
 
 def encrypt_secret(plain_text: str) -> str:
-    """Mã hóa key trước khi lưu DB nếu có MASTER_ENCRYPTION_KEY; fallback base64 nếu chưa đặt."""
     master = os.environ.get("MASTER_ENCRYPTION_KEY", "").strip()
     raw = plain_text.encode("utf-8")
     if not master:
@@ -94,14 +93,12 @@ def decrypt_secret(token_str: str) -> str:
 
 
 def save_user_mexc_keys(uid, api_key: str, secret_key: str):
-    """Lưu/cập nhật API key MEXC riêng cho từng user_id."""
     row = {
         "user_id": uid,
         "mexc_api_key": encrypt_secret(api_key.strip()),
         "mexc_secret_key": encrypt_secret(secret_key.strip()),
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
-    # Thử lưu vào bảng riêng user_mexc_keys trước; nếu chưa có bảng thì fallback sang user_settings
     try:
         db("user_mexc_keys", "?on_conflict=user_id", row)
     except Exception:
@@ -132,16 +129,15 @@ def get_user_mexc_keys(uid):
     except Exception:
         pass
 
-    raise RuntimeError("Tài khoản của bạn chưa gán MEXC API Key. Dùng /setmexc <API_KEY> <SECRET_KEY>.")
+    raise RuntimeError("Tài khoản chưa gán MEXC API Key. Dùng /setmexc <API_KEY> <SECRET_KEY>.")
 
 
 def is_user_allowed_to_trade(chat_id: int, uid) -> tuple[bool, str]:
-    """Kiểm tra quyền giao dịch của từng người dùng."""
     allowed_chats_raw = os.environ.get("ALLOWED_TRADE_CHAT_IDS", "").strip()
     if allowed_chats_raw:
         allowed_set = {x.strip() for x in allowed_chats_raw.split(",") if x.strip()}
         if str(chat_id) not in allowed_set:
-            return False, "Tài khoản của bạn chưa được cấp quyền thực hiện lệnh giao dịch."
+            return False, "Tài khoản chưa được cấp quyền thực hiện lệnh giao dịch."
 
     try:
         rows = db("user_settings", f"?user_id=eq.{uid}&select=*&limit=1")
@@ -239,36 +235,69 @@ def mexc_place_order_for_user(chat_id, uid, symbol, side, order_type="MARKET", q
     return mexc_signed_request_for_user(uid, "POST", "/api/v3/order", params=params)
 
 
-# ================= QUẢN LÝ BẢNG demo_price_settings =================
-def list_price_settings(uid):
-    return db("demo_price_settings", f"?user_id=eq.{uid}&select=id,symbol,buy_price,sell_price,is_active&order=symbol.asc&limit=50")
+# ================= QUẢN LÝ BẢNG trade_price_settings =================
+def list_trade_price_settings(uid):
+    return db(
+        "trade_price_settings",
+        f"?user_id=eq.{uid}&select=id,symbol,buy_price,sell_price,trade_qty,is_active&order=symbol.asc&limit=50",
+    )
 
 
-def upsert_price_setting(uid, symbol: str, buy_price: Decimal, sell_price: Decimal):
+def upsert_trade_price_setting(uid, symbol: str, buy_price: Decimal, sell_price: Decimal, trade_qty: Decimal):
     sym = symbol.strip().upper().replace("/", "")
     row = {
         "user_id": uid,
         "symbol": sym,
         "buy_price": str(buy_price.normalize()),
         "sell_price": str(sell_price.normalize()),
+        "trade_qty": str(trade_qty.normalize()),
         "is_active": True,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
-    existing = db("demo_price_settings", f"?user_id=eq.{uid}&symbol=eq.{urllib.parse.quote(sym)}&select=id&limit=1")
+    existing = db("trade_price_settings", f"?user_id=eq.{uid}&symbol=eq.{urllib.parse.quote(sym)}&select=id&limit=1")
     if existing:
-        db("demo_price_settings", f"?user_id=eq.{uid}&symbol=eq.{urllib.parse.quote(sym)}", row, method="PATCH")
+        db("trade_price_settings", f"?user_id=eq.{uid}&symbol=eq.{urllib.parse.quote(sym)}", row, method="PATCH")
         return "updated", sym
-    db("demo_price_settings", "?on_conflict=user_id,symbol", row)
+    db("trade_price_settings", "?on_conflict=user_id,symbol", row)
     return "created", sym
 
 
-def delete_price_setting(uid, symbol: str) -> bool:
+def delete_trade_price_setting(uid, symbol: str) -> bool:
     sym = symbol.strip().upper().replace("/", "")
-    existing = db("demo_price_settings", f"?user_id=eq.{uid}&symbol=eq.{urllib.parse.quote(sym)}&select=id&limit=1")
+    existing = db("trade_price_settings", f"?user_id=eq.{uid}&symbol=eq.{urllib.parse.quote(sym)}&select=id&limit=1")
     if not existing:
         return False
-    db("demo_price_settings", f"?user_id=eq.{uid}&symbol=eq.{urllib.parse.quote(sym)}", method="DELETE")
+    db("trade_price_settings", f"?user_id=eq.{uid}&symbol=eq.{urllib.parse.quote(sym)}", method="DELETE")
     return True
+
+
+def format_trade_price_settings_text(rows):
+    if not rows:
+        return "Chưa có cấu hình giao dịch nào. Bấm '➕ Thêm / Sửa giá' để tạo."
+    lines = []
+    for r in rows:
+        status_txt = "Bật" if r.get("is_active", True) else "Tắt"
+        lines.append(
+            f"• {r['symbol']} | Mua: {r['buy_price']} | Bán: {r['sell_price']} | SL: {r['trade_qty']} ({status_txt})"
+        )
+    return "Cấu hình giao dịch MEXC của bạn:\n" + "\n".join(lines)
+
+
+def send_trade_price_menu(chat_id, uid, message_id=None):
+    rows = list_trade_price_settings(uid)
+    text = format_trade_price_settings_text(rows)
+    inline = [[{"text": "➕ Thêm / Sửa giá", "callback_data": "pset:add"}]]
+    del_row = []
+    for r in rows[:10]:
+        sym = r["symbol"]
+        if len(("pset:del:" + sym).encode()) <= 64:
+            del_row.append({"text": "🗑️ " + sym, "callback_data": "pset:del:" + sym})
+            if len(del_row) == 2:
+                inline.append(del_row)
+                del_row = []
+    if del_row:
+        inline.append(del_row)
+    telegram_send(text, chat_id, inline=inline, message_id=message_id)
 
 
 def telegram_send(message, chat=None, menu=False, inline=None, message_id=None):
@@ -280,11 +309,9 @@ def telegram_send(message, chat=None, menu=False, inline=None, message_id=None):
         if menu:
             payload["reply_markup"] = {
                 "keyboard": [
-                    ["👤 Tài khoản", "💰 Số dư ảo"],
-                    ["📊 PNL mô phỏng", "🟢 Trạng thái"],
-                    ["📜 Lịch sử", "🧪 Phiên kiểm thử"],
-                    ["📅 Báo cáo", "⚙️ Cài đặt"],
-                    ["📈 Biểu đồ", "🔔 Đổi thông báo"],
+                    ["👤 Tài khoản", "💰 Số dư MEXC"],
+                    ["🎯 Cài giá", "🟢 Trạng thái"],
+                    ["⚙️ Cài đặt", "🔔 Đổi thông báo"],
                     ["📈 Thị trường"],
                 ],
                 "resize_keyboard": True,
@@ -400,6 +427,16 @@ def telegram_poll():
                                     telegram_send("Đã bỏ lưu " + symbol, chat["id"])
                         except Exception:
                             telegram_send("Không truy cập được danh sách yêu thích. Kiểm tra bảng favorite_symbols.", chat["id"])
+                    elif action.startswith("pset:"):
+                        uid = account(chat["id"])
+                        if action == "pset:add":
+                            pending_price_flow[chat["id"]] = {"step": "symbol", "data": {}}
+                            telegram_send("Nhập cặp coin cần cài giá (VD: BTCUSDT). Gửi /cancel để hủy.", chat["id"])
+                        elif action.startswith("pset:del:"):
+                            sym = action[9:]
+                            deleted = delete_trade_price_setting(uid, sym)
+                            telegram_send("Đã xóa cấu hình " + sym if deleted else "Không tìm thấy cấu hình " + sym, chat["id"])
+                            send_trade_price_menu(chat["id"], uid)
                     elif action == "search:token":
                         pending_search.add(chat["id"])
                         telegram_send("Nhập tên Token cần tìm (ví dụ BTC, ETH). Gửi /cancel để hủy.", chat["id"])
@@ -441,7 +478,6 @@ def telegram_poll():
                                         [{"text": "⭐ Lưu", "callback_data": "fav:add:" + symbol}, {"text": "Bỏ lưu", "callback_data": "fav:remove:" + symbol}],
                                         [{"text": "⭐ Yêu thích", "callback_data": "fav:list"}],
                                         [{"text": "🔄 Cập nhật giá", "callback_data": "price:" + symbol}, {"text": "📊 Lịch sử 7 ngày", "callback_data": "history:" + symbol}],
-                                        [{"text": "🧮 Tính PNL mô phỏng", "web_app": {"url": "https://tradebottelegram-production.up.railway.app/calculator"}}],
                                     ],
                                 )
                             except Exception:
@@ -460,17 +496,84 @@ def telegram_poll():
 
                 command = {
                     "👤 Tài khoản": "/account",
-                    "💰 Số dư ảo": "/balance",
-                    "📊 PNL mô phỏng": "/pnl",
+                    "💰 Số dư MEXC": "/mexc_bal",
+                    "🎯 Cài giá": "/prices",
                     "🟢 Trạng thái": "/status",
-                    "📜 Lịch sử": "/history",
-                    "🧪 Phiên kiểm thử": "/demo",
-                    "📅 Báo cáo": "/report",
                     "⚙️ Cài đặt": "/settings",
-                    "📈 Biểu đồ": "/chart",
                     "🔔 Đổi thông báo": "/notifications",
                     "📈 Thị trường": "/market",
                 }.get(raw_text, parts[0])
+
+                if chat_id in pending_price_flow:
+                    if command == "/cancel":
+                        pending_price_flow.pop(chat_id, None)
+                        telegram_send("Đã hủy cài đặt giá.", chat_id)
+                        continue
+                    if command.startswith("/"):
+                        telegram_send("Đang cài giá. Nhập giá trị yêu cầu hoặc gửi /cancel để hủy.", chat_id)
+                        continue
+
+                    flow = pending_price_flow[chat_id]
+                    step = flow["step"]
+                    val = raw_text.strip()
+                    user_row = get_user_by_chat(chat_id)
+                    if not user_row:
+                        pending_price_flow.pop(chat_id, None)
+                        telegram_send("Nhấn /start để đăng ký.", chat_id)
+                        continue
+                    uid = user_row["id"]
+
+                    if step == "symbol":
+                        sym = val.upper().replace("/", "")
+                        if not (sym.isascii() and sym.isalnum() and 3 <= len(sym) <= 25):
+                            telegram_send("Cặp không hợp lệ. Nhập lại (VD: BTCUSDT) hoặc /cancel:", chat_id)
+                            continue
+                        flow["data"]["symbol"] = sym
+                        flow["step"] = "buy"
+                        telegram_send(f"Cặp {sym}. Nhập giá mua:", chat_id)
+                        continue
+                    if step == "buy":
+                        try:
+                            buy_p = Decimal(val)
+                            if not (buy_p.is_finite() and buy_p > 0):
+                                raise ValueError()
+                        except Exception:
+                            telegram_send("Giá mua phải là số dương. Nhập lại hoặc /cancel:", chat_id)
+                            continue
+                        flow["data"]["buy_price"] = buy_p
+                        flow["step"] = "sell"
+                        telegram_send("Nhập giá bán:", chat_id)
+                        continue
+                    if step == "sell":
+                        try:
+                            sell_p = Decimal(val)
+                            if not (sell_p.is_finite() and sell_p > 0):
+                                raise ValueError()
+                        except Exception:
+                            telegram_send("Giá bán phải là số dương. Nhập lại hoặc /cancel:", chat_id)
+                            continue
+                        flow["data"]["sell_price"] = sell_p
+                        flow["step"] = "qty"
+                        telegram_send("Nhập số lượng giao dịch (VD: 0.001):", chat_id)
+                        continue
+                    if step == "qty":
+                        try:
+                            qty_d = Decimal(val)
+                            if not (qty_d.is_finite() and qty_d > 0):
+                                raise ValueError()
+                        except Exception:
+                            telegram_send("Số lượng phải là số dương. Nhập lại hoặc /cancel:", chat_id)
+                            continue
+                        pending_price_flow.pop(chat_id, None)
+                        mode_str, norm_sym = upsert_trade_price_setting(
+                            uid, flow["data"]["symbol"], flow["data"]["buy_price"], flow["data"]["sell_price"], qty_d
+                        )
+                        telegram_send(
+                            f"{'Đã cập nhật' if mode_str == 'updated' else 'Đã lưu'} {norm_sym}\nMua: {flow['data']['buy_price'].normalize()} | Bán: {flow['data']['sell_price'].normalize()} | SL: {qty_d.normalize()}",
+                            chat_id,
+                        )
+                        send_trade_price_menu(chat_id, uid)
+                        continue
 
                 if chat_id in pending_search:
                     pending_search.discard(chat_id)
@@ -491,12 +594,11 @@ def telegram_poll():
                 elif command == "/start":
                     account(chat_id)
                     telegram_send(
-                        "Chào mừng! Tài khoản cá nhân đã sẵn sàng.\n"
+                        "Bot giao dịch MEXC đã sẵn sàng.\n"
                         "/setmexc <API_KEY> <SECRET_KEY> - Gán API MEXC riêng\n"
                         "/mexc_bal - Số dư MEXC cá nhân\n"
                         "/buy <PAIR> <USDT> | /sell <PAIR> <QTY>\n"
-                        "/setprice <PAIR> <BUY_PRICE> <SELL_PRICE> - Lưu/sửa giá\n"
-                        "/prices - Xem cấu hình giá | /delprice <PAIR> - Xóa giá",
+                        "/prices - Cài đặt giá mua/bán & số lượng",
                         chat_id,
                         menu=True,
                     )
@@ -509,13 +611,12 @@ def telegram_poll():
                 uid = user_row["id"]
 
                 if command == "/setmexc":
-                    # Gán API key riêng cho user hiện tại
                     try:
                         args = parts[1].split()
                         if len(args) != 2:
                             raise ValueError()
                         save_user_mexc_keys(uid, args[0], args[1])
-                        telegram_send("Đã lưu MEXC API Key riêng cho tài khoản của bạn. Hãy xóa tin nhắn chứa key để bảo mật.", chat_id)
+                        telegram_send("Đã lưu MEXC API Key riêng. Hãy xóa tin nhắn chứa key để bảo mật.", chat_id)
                     except Exception as exc:
                         telegram_send(f"Cú pháp: /setmexc <API_KEY> <SECRET_KEY>\nLỗi: {exc}", chat_id)
                 elif command == "/mexc_bal":
@@ -556,72 +657,34 @@ def telegram_poll():
                         telegram_send("Kết quả /sell:\n" + json.dumps(res, ensure_ascii=False)[:1500], chat_id)
                     except Exception as exc:
                         telegram_send(f"Cú pháp: /sell BTCUSDT 0.001\nChi tiết: {exc}", chat_id)
+                elif command == "/prices":
+                    send_trade_price_menu(chat_id, uid)
                 elif command == "/setprice":
-                    # Lưu hoặc sửa cấu hình giá mua & bán trong demo_price_settings
                     try:
                         args = parts[1].split()
-                        if len(args) != 3:
+                        if len(args) not in (3, 4):
                             raise ValueError()
                         sym = args[0].upper().replace("/", "")
                         buy_p = Decimal(args[1])
                         sell_p = Decimal(args[2])
-                        if not (buy_p.is_finite() and sell_p.is_finite() and buy_p > 0 and sell_p > 0):
-                            raise ValueError("Giá mua và giá bán phải là số dương.")
-                        mode_str, norm_sym = upsert_price_setting(uid, sym, buy_p, sell_p)
-                        action_vi = "Đã cập nhật" if mode_str == "updated" else "Đã lưu"
-                        telegram_send(f"{action_vi} cấu hình {norm_sym}: Mua={buy_p.normalize()} | Bán={sell_p.normalize()}", chat_id)
+                        qty_d = Decimal(args[3]) if len(args) == 4 else Decimal("0.001")
+                        if not all(x.is_finite() and x > 0 for x in (buy_p, sell_p, qty_d)):
+                            raise ValueError("Giá và số lượng phải là số dương.")
+                        mode_str, norm_sym = upsert_trade_price_setting(uid, sym, buy_p, sell_p, qty_d)
+                        telegram_send(
+                            f"{'Đã cập nhật' if mode_str == 'updated' else 'Đã lưu'} {norm_sym}: Mua={buy_p.normalize()} | Bán={sell_p.normalize()} | SL={qty_d.normalize()}",
+                            chat_id,
+                        )
                     except Exception as exc:
-                        telegram_send(f"Cú pháp: /setprice BTCUSDT 60000 65000\nChi tiết: {exc}", chat_id)
-                elif command == "/prices":
-                    try:
-                        rows = list_price_settings(uid)
-                        if not rows:
-                            telegram_send("Chưa có cấu hình giá nào trong demo_price_settings.", chat_id)
-                        else:
-                            lines = [
-                                f"• {r['symbol']}: Mua={r['buy_price']} | Bán={r['sell_price']} ({'Bật' if r.get('is_active', True) else 'Tắt'})"
-                                for r in rows
-                            ]
-                            telegram_send("Cấu hình giá của bạn:\n" + "\n".join(lines), chat_id)
-                    except Exception as exc:
-                        telegram_send(f"Lỗi đọc demo_price_settings: {exc}", chat_id)
+                        telegram_send(f"Cú pháp: /setprice BTCUSDT 60000 65000 0.001\nChi tiết: {exc}", chat_id)
                 elif command == "/delprice":
                     try:
                         if len(parts) < 2 or not parts[1].strip():
                             raise ValueError()
-                        deleted = delete_price_setting(uid, parts[1].strip())
+                        deleted = delete_trade_price_setting(uid, parts[1].strip())
                         telegram_send("Đã xóa cấu hình giá." if deleted else "Không tìm thấy cấu hình giá cho cặp này.", chat_id)
                     except Exception:
                         telegram_send("Cú pháp: /delprice BTCUSDT", chat_id)
-                elif command == "/calc":
-                    try:
-                        args = parts[1].split()
-                        if len(args) != 3 or any(len(x) > 30 for x in args):
-                            raise ValueError()
-                        buy, sell, qty = map(Decimal, args)
-                        if not all(x.is_finite() and Decimal("0") < x <= Decimal("1000000000") for x in (buy, sell, qty)):
-                            raise ValueError()
-                        telegram_send("Bài toán giả lập, không đặt lệnh.\nPNL trước phí: " + str((sell - buy) * qty), chat_id)
-                    except Exception:
-                        telegram_send("Cú pháp: /calc 100 105 1 (giá mua giả định, giá bán giả định, số lượng ảo)", chat_id)
-                elif command == "/demo":
-                    now = datetime.now(timezone.utc).isoformat()
-                    db("simulation_sessions", "", {"user_id": uid, "started_at": now, "ended_at": now, "initial_balance": 100, "final_balance": 106, "total_trades": 10, "winning_trades": 6, "losing_trades": 4, "gross_profit": 12, "gross_loss": 5, "fees": 1, "status": "completed"})
-                    telegram_send("Đã lưu ví dụ kế toán giả lập: 100 → 106; PNL +6. Không thay đổi số dư ví ảo.", chat_id)
-                elif command in ("/history", "/chart", "/report"):
-                    base = f"?user_id=eq.{uid}"
-                    if command == "/report":
-                        lines = []
-                        for days in (1, 7, 30):
-                            since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat().replace("+", "%2B")
-                            s_rows = db("simulation_sessions", base + "&started_at=gte." + since + "&select=net_pnl&limit=1000")
-                            total = sum((Decimal(str(x["net_pnl"])) for x in s_rows), Decimal(0))
-                            lines.append(f"{days} ngày gần nhất: {total} ({len(s_rows)} phiên)")
-                        telegram_send("Báo cáo giả lập (tối đa 1000 phiên mỗi kỳ):\n" + "\n".join(lines), chat_id)
-                    else:
-                        s_rows = db("simulation_sessions", base + "&select=id,net_pnl,final_balance&order=id.desc&limit=10")
-                        lines = [f"#{x['id']}: PNL {x['net_pnl']}" if command == "/history" else f"#{x['id']}: {x['final_balance']}" for x in s_rows]
-                        telegram_send(("Lịch sử giả lập" if command == "/history" else "Số dư cuối từng ví dụ (không phải số dư ví)") + "\n" + ("\n".join(lines) or "Chưa có dữ liệu."), chat_id)
                 elif command in ("/settings", "/notifications"):
                     query = f"?user_id=eq.{uid}"
                     settings = db("user_settings", query + "&select=notifications,language")[0]
@@ -630,12 +693,6 @@ def telegram_poll():
                         db("user_settings", query, {"notifications": value}, method="PATCH")
                         settings["notifications"] = value
                     telegram_send("Ngôn ngữ: " + settings["language"] + "\nThông báo: " + ("Bật" if settings["notifications"] else "Tắt"), chat_id)
-                elif command == "/balance":
-                    wallet = db("user_wallets", f"?user_id=eq.{uid}&select=virtual_balance")
-                    telegram_send("Số dư ảo: " + str(wallet[0]["virtual_balance"]), chat_id)
-                elif command == "/pnl":
-                    sessions = db("simulation_sessions", f"?user_id=eq.{uid}&select=net_pnl&order=id.desc&limit=10")
-                    telegram_send("PNL mô phỏng 10 phiên gần nhất: " + str([s["net_pnl"] for s in sessions]) if sessions else "Chưa có phiên mô phỏng cá nhân.", chat_id)
                 elif command == "/account":
                     telegram_send("Mã tài khoản: " + str(uid), chat_id)
                 elif command == "/status":
@@ -648,7 +705,7 @@ def telegram_poll():
                     except Exception:
                         pass
                     telegram_send(
-                        f"Bot đang hoạt động.\nKey MEXC cá nhân: {'Đã gắn' if has_personal_key else 'Chưa gắn'}\nQuyền trade: {'Có' if allowed else 'Không'}\nTrade hệ thống: {'BẬT' if global_on else 'TẮT'}",
+                        f"Chế độ: THẬT\nKey MEXC cá nhân: {'Đã gắn' if has_personal_key else 'Chưa gắn'}\nQuyền trade: {'Có' if allowed else 'Không'}\nTrade hệ thống: {'BẬT' if global_on else 'TẮT'}",
                         chat_id,
                     )
         except Exception as exc:
@@ -658,7 +715,6 @@ def telegram_poll():
 
 class Handler(BaseHTTPRequestHandler):
     def _authorized_user(self):
-        """Xác thực Bearer token cho endpoint nhạy cảm; trả về (uid_or_None, is_admin)."""
         auth = self.headers.get("Authorization", "")
         if not auth.startswith("Bearer "):
             return None, False
@@ -671,7 +727,6 @@ class Handler(BaseHTTPRequestHandler):
             q_uid = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("user_id", [None])[0]
             return q_uid, True
 
-        # Hỗ trợ token theo từng user nếu có bảng user_api_tokens (token_hash SHA-256)
         tok_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
         try:
             rows = db("user_api_tokens", f"?token_hash=eq.{tok_hash}&select=user_id&limit=1")
@@ -680,41 +735,6 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
         return None, False
-
-    def do_POST(self):
-        if self.path not in ("/api/simulation/run", "/api/telegram/test"):
-            self.reply(404, {"ok": False})
-            return
-        token = os.environ.get("SIMULATION_TOKEN", "")
-        if not token or not hmac.compare_digest(self.headers.get("Authorization", "").encode(), ("Bearer " + token).encode()):
-            self.reply(401, {"ok": False, "error": "Unauthorized"})
-            return
-        if self.path == "/api/telegram/test":
-            sent = False
-            self.reply(200 if sent else 502, {"ok": sent, "telegram_sent": sent})
-            return
-        try:
-            url = os.environ["SUPABASE_URL"].rstrip("/")
-            key = os.environ["SUPABASE_KEY"]
-            headers = {"apikey": key, "Content-Type": "application/json", "Prefer": "return=minimal"}
-            if key.startswith("eyJ"):
-                headers["Authorization"] = "Bearer " + key
-
-            def insert(table, row):
-                req = urllib.request.Request(url + "/rest/v1/" + table, data=json.dumps(row).encode(), headers=headers, method="POST")
-                with urllib.request.urlopen(req, timeout=8):
-                    pass
-
-            prices = [100 + i * 0.2 + (i % 5) * 0.1 for i in range(50)]
-            now = datetime.now(timezone.utc).isoformat()
-            history = {"symbol": "DEMO", "price": prices[-1], "ma7": sum(prices[-7:]) / 7, "ma25": sum(prices[-25:]) / 25, "source": "synthetic"}
-            session = {"started_at": now, "ended_at": now, "initial_balance": 100, "final_balance": 106, "total_trades": 10, "winning_trades": 6, "losing_trades": 4, "gross_profit": 12, "gross_loss": 5, "fees": 1, "status": "completed"}
-            insert("simulation_history", history)
-            insert("simulation_sessions", session)
-            self.reply(200, {"ok": True, "mode": "offline_simulation", "history": history, "session": session, "net_pnl": 6, "telegram_sent": False})
-        except Exception as exc:
-            print("Simulation save failed:", type(exc).__name__, flush=True)
-            self.reply(502, {"ok": False, "error": "Save failed; partial write possible"})
 
     def reply(self, status, data):
         body = json.dumps(data).encode("utf-8")
@@ -726,17 +746,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
-        if path == "/calculator":
-            body = "<!doctype html><html lang=\"vi\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>PNL mô phỏng</title><style>body{font:17px system-ui;margin:24px;max-width:480px}label{display:block;margin-top:18px}input{box-sizing:border-box;width:100%;padding:12px;font:inherit;border:1px solid #888;border-radius:8px}output{display:block;font-size:30px;margin-top:12px}</style><h2>Tính PNL mô phỏng</h2><p>Bài toán giả định, không đặt lệnh.</p><label>Giá mua giả định<input id=\"b\" type=\"number\" min=\"0\" step=\"any\" value=\"100\"></label><label>Giá bán giả định<input id=\"s\" type=\"number\" min=\"0\" step=\"any\" value=\"105\"></label><label>Số lượng ảo<input id=\"q\" type=\"number\" min=\"0\" step=\"any\" value=\"1\"></label><p>PNL trước phí</p><output id=\"o\"></output><script>function calc(){const v=['b','s','q'].map(id=>document.getElementById(id).valueAsNumber);document.getElementById('o').textContent=v.every(x=>Number.isFinite(x)&&x>0)?((v[1]-v[0])*v[2]).toFixed(4):'Nhập số dương hợp lệ';}document.addEventListener('input',calc);calc();</script></html>".encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
         if path in ("/", "/api/status"):
-            data = {"ok": True, "mode": "offline_simulation", "platform": "railway"}
-            status = 200
+            data, status = {"ok": True, "mode": "live", "platform": "railway"}, 200
         elif path == "/api/db_status":
             try:
                 url = os.environ["SUPABASE_URL"].rstrip("/")
@@ -744,7 +755,7 @@ class Handler(BaseHTTPRequestHandler):
                 headers = {"apikey": key}
                 if key.startswith("eyJ"):
                     headers["Authorization"] = "Bearer " + key
-                req = urllib.request.Request(url + "/rest/v1/bot_logs?select=*&limit=1", headers=headers)
+                req = urllib.request.Request(url + "/rest/v1/user_settings?select=*&limit=1", headers=headers)
                 with urllib.request.urlopen(req, timeout=8) as response:
                     data = {"ok": True, "database_connected": response.status == 200}
                 status = 200
@@ -781,10 +792,6 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 data = {"ok": False, "error": str(exc)}
                 status = 502
-        elif path == "/api/market":
-            prices = [100 + i * 0.2 + (i % 5) * 0.1 for i in range(50)]
-            data = {"ok": True, "mode": "offline_simulation", "source": "synthetic", "price": prices[-1], "ma7": sum(prices[-7:]) / 7, "ma25": sum(prices[-25:]) / 25}
-            status = 200
         else:
             data, status = {"ok": False, "error": "Not found"}, 404
         body = json.dumps(data).encode("utf-8")
