@@ -159,7 +159,6 @@ async def process_symbol_tick(user_id: int, symbol: str, cfg: dict, bot):
         # --- TRẠNG THÁI 1: CHỜ VÀO LỆNH MUA ---
         if state == "IDLE":
             entry = cfg["buy_price"]
-            # Kích hoạt mua khi giá thị trường giảm về <= buy_price
             if mkt <= entry:
                 slippage_pct = ((entry - mkt) / entry) * 100 if entry > 0 else 0.0
                 max_slip = cfg.get("max_slippage_pct", DEFAULT_SLIPPAGE_PCT)
@@ -169,7 +168,6 @@ async def process_symbol_tick(user_id: int, symbol: str, cfg: dict, bot):
                     )
                     return
 
-                # Mô phỏng khớp từng phần (70% lần đầu, 30% lần kế tiếp; hoặc khớp đủ nếu vốn nhỏ)
                 total_target_qty = cfg["amount"] / mkt if mkt > 0 else 0.0
                 if total_target_qty <= 0:
                     return
@@ -205,7 +203,6 @@ async def process_symbol_tick(user_id: int, symbol: str, cfg: dict, bot):
                             parse_mode="HTML",
                         )
                 else:
-                    # Hoàn tất phần còn lại của lệnh mua
                     remaining_qty = max(0.0, total_target_qty - cfg["filled_qty"])
                     prev_qty = cfg["filled_qty"]
                     prev_avg = cfg["avg_entry_price"] or mkt
@@ -247,12 +244,10 @@ async def process_symbol_tick(user_id: int, symbol: str, cfg: dict, bot):
                 cfg["breakeven_moved"] = False
                 cfg["partial_tp_done"] = False
 
-                # Kích hoạt Cooldown & tắt tự động cặp này
                 cd_min = cfg.get("cooldown_minutes", DEFAULT_COOLDOWN_MIN)
                 cfg["cooldown_until"] = time.time() + cd_min * 60
                 cfg["active"] = False
 
-                # Cập nhật chuỗi thua liên tiếp & Circuit Breaker
                 risk["consecutive_sl"] += 1
                 cb_triggered = False
                 if risk["consecutive_sl"] >= MAX_CONSECUTIVE_SL:
@@ -417,8 +412,13 @@ def build_dashboard_view(user_id: int):
     return "\n".join(lines), InlineKeyboardMarkup(keyboard)
 
 
-def build_editor_view(draft: dict, is_new: bool = False, warnings: list[str] | None = None):
-    """Tạo nội dung & bàn phím cho Thẻ Thêm / Sửa chi tiết."""
+def build_editor_view(
+    draft: dict,
+    is_new: bool = False,
+    warnings: list[str] | None = None,
+    quick_mode: str | None = None,
+):
+    """Tạo nội dung & bàn phím cho Thẻ Thêm / Sửa chi tiết (tối ưu màn hình mobile)."""
     symbol = draft["symbol"]
     mkt_price = get_market_price(symbol)
 
@@ -438,20 +438,35 @@ def build_editor_view(draft: dict, is_new: bool = False, warnings: list[str] | N
         warn_block = f"\n\n<b>Cảnh báo cấu hình:</b>\n{warn_lines}"
 
     text = (
-        f"⚙️ <b>THIẾT LẬP GIAO DỊCH: <code>{symbol}</code></b>\n"
-        f"<i>Giá thị trường hiện tại: <code>{mkt_price} USDT</code></i>\n\n"
-        f"├ <b>Giá Mua (Entry):</b> <code>{draft['buy_price']}</code> <i>({buy_diff:+.2f}%)</i>\n"
-        f"├ <b>Giá Bán (TP):</b> <code>{draft['sell_price']}</code> <i>(Lãi {sell_diff:+.2f}%)</i>\n"
+        f"⚙️ <b>THIẾT LẬP: <code>{symbol}</code></b> | Giá: <code>{mkt_price}</code>\n\n"
+        f"├ <b>Mua (Entry):</b> <code>{draft['buy_price']}</code> <i>({buy_diff:+.2f}%)</i>\n"
+        f"├ <b>Bán (TP):</b> <code>{draft['sell_price']}</code> <i>(Lãi {sell_diff:+.2f}%)</i>\n"
         f"├ <b>Cắt lỗ (SL):</b> <code>{sl_price}</code> <i>(-{draft['sl_percent']}%)</i>\n"
-        f"├ <b>Số vốn (Amount):</b> <code>{draft['amount']} USDT</code>\n"
-        f"├ <b>Trạng thái:</b> {status_text} (<code>{draft.get('order_state', 'IDLE')}</code>)\n"
+        f"├ <b>Vốn:</b> <code>{draft['amount']} USDT</code> | <b>Trạng thái:</b> {status_text}\n"
         f"├ <b>Trượt giá / Cooldown:</b> <code>±{draft.get('max_slippage_pct', 0.5)}%</code> / <code>{draft.get('cooldown_minutes', 30)}p</code>\n"
-        f"└ <b>Dời SL hòa vốn / Chốt lời 1:</b> <code>+{draft.get('breakeven_trigger_pct', 3.5)}%</code> / "
+        f"└ <b>Dời SL / Chốt 1:</b> <code>+{draft.get('breakeven_trigger_pct', 3.5)}%</code> / "
         f"<code>+{draft.get('partial_tp_pct', 3.5)}% ({draft.get('partial_tp_ratio', 50)}%)</code>"
         f"{warn_block}"
     )
 
     keyboard = []
+
+    # Thanh chọn nhanh % khi bấm Sửa Giá Mua / Giá Bán
+    if quick_mode == "buy_price":
+        keyboard.append([
+            InlineKeyboardButton("-1%", callback_data="qbuy:-1"),
+            InlineKeyboardButton("-2%", callback_data="qbuy:-2"),
+            InlineKeyboardButton("-5%", callback_data="qbuy:-5"),
+            InlineKeyboardButton("✍️ Gõ", callback_data="prompt:buy_price"),
+        ])
+    elif quick_mode == "sell_price":
+        keyboard.append([
+            InlineKeyboardButton("+2%", callback_data="qsell:2"),
+            InlineKeyboardButton("+5%", callback_data="qsell:5"),
+            InlineKeyboardButton("+10%", callback_data="qsell:10"),
+            InlineKeyboardButton("✍️ Gõ", callback_data="prompt:sell_price"),
+        ])
+
     if is_new:
         keyboard.append([
             InlineKeyboardButton("BTC", callback_data="set_sym:BTCUSDT"),
@@ -462,8 +477,8 @@ def build_editor_view(draft: dict, is_new: bool = False, warnings: list[str] | N
 
     keyboard.extend([
         [
-            InlineKeyboardButton("📉 Sửa Giá Mua", callback_data="prompt:buy_price"),
-            InlineKeyboardButton("📈 Sửa Giá Bán", callback_data="prompt:sell_price"),
+            InlineKeyboardButton("📉 Sửa Giá Mua", callback_data="quick:buy_price"),
+            InlineKeyboardButton("📈 Sửa Giá Bán", callback_data="quick:sell_price"),
         ],
         [
             InlineKeyboardButton("💵 Sửa Vốn", callback_data="prompt:amount"),
@@ -471,11 +486,11 @@ def build_editor_view(draft: dict, is_new: bool = False, warnings: list[str] | N
         ],
         [
             InlineKeyboardButton("🎯 Dời SL hòa vốn", callback_data="prompt:breakeven_trigger_pct"),
-            InlineKeyboardButton("✂️ Chốt lời từng phần", callback_data="prompt:partial_tp_pct"),
+            InlineKeyboardButton("✂️ Chốt lời 1 phần", callback_data="prompt:partial_tp_pct"),
         ],
         [
-            InlineKeyboardButton("🌊 Trượt giá tối đa", callback_data="prompt:max_slippage_pct"),
-            InlineKeyboardButton("⏳ Cooldown SL (phút)", callback_data="prompt:cooldown_minutes"),
+            InlineKeyboardButton("🌊 Trượt giá (%)", callback_data="prompt:max_slippage_pct"),
+            InlineKeyboardButton("⏳ Cooldown (p)", callback_data="prompt:cooldown_minutes"),
         ],
         [
             InlineKeyboardButton("⏯️ Bật / Tắt", callback_data="toggle_active"),
@@ -507,6 +522,7 @@ def build_editor_view(draft: dict, is_new: bool = False, warnings: list[str] | N
 # =====================================================================
 async def cmd_price_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Mở màn hình chính khi bấm nút '🎯 Cài giá' hoặc gõ /caigia."""
+    context.user_data["quick_mode"] = None
     user_id = update.effective_user.id
     text, markup = build_dashboard_view(user_id)
     await update.message.reply_text(text, reply_markup=markup, parse_mode="HTML")
@@ -554,11 +570,47 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = query.from_user.id
     data = query.data
 
+    # Mở thanh chọn % nhanh cho Giá Mua / Giá Bán
+    if data.startswith("quick:"):
+        mode = data.split(":")[1]
+        cur_mode = context.user_data.get("quick_mode")
+        context.user_data["quick_mode"] = None if cur_mode == mode else mode
+        text, markup = build_editor_view(
+            context.user_data["draft"],
+            is_new=context.user_data.get("is_new", False),
+            quick_mode=context.user_data["quick_mode"],
+        )
+        await query.edit_message_text(text, reply_markup=markup, parse_mode="HTML")
+        return
+
+    # Chọn nhanh % Giá Mua so với giá thị trường
+    if data.startswith("qbuy:"):
+        pct = float(data.split(":")[1])
+        draft = context.user_data["draft"]
+        mkt = get_market_price(draft["symbol"])
+        draft["buy_price"] = round(mkt * (1 + pct / 100), 6)
+        context.user_data["quick_mode"] = None
+        text, markup = build_editor_view(draft, is_new=context.user_data.get("is_new", False))
+        await query.edit_message_text(text, reply_markup=markup, parse_mode="HTML")
+        return
+
+    # Chọn nhanh % lãi Giá Bán tính theo Giá Mua
+    if data.startswith("qsell:"):
+        pct = float(data.split(":")[1])
+        draft = context.user_data["draft"]
+        draft["sell_price"] = round(draft["buy_price"] * (1 + pct / 100), 6)
+        context.user_data["quick_mode"] = None
+        text, markup = build_editor_view(draft, is_new=context.user_data.get("is_new", False))
+        await query.edit_message_text(text, reply_markup=markup, parse_mode="HTML")
+        return
+
     if data == "cfg_close":
+        context.user_data["quick_mode"] = None
         await query.message.delete()
         return
 
     if data in ("cfg_back", "cfg_refresh"):
+        context.user_data["quick_mode"] = None
         text, markup = build_dashboard_view(user_id)
         await query.edit_message_text(text, reply_markup=markup, parse_mode="HTML")
         return
@@ -573,6 +625,7 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "cfg_add_new":
+        context.user_data["quick_mode"] = None
         context.user_data["draft"] = default_draft("BTCUSDT")
         context.user_data["is_new"] = True
         context.user_data["card_msg_id"] = query.message.message_id
@@ -581,6 +634,7 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data.startswith("cfg_edit:"):
+        context.user_data["quick_mode"] = None
         symbol = data.split(":")[1]
         existing = USER_CONFIGS.get(user_id, {}).get(symbol)
         if not existing:
@@ -595,6 +649,7 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data.startswith("set_sym:"):
+        context.user_data["quick_mode"] = None
         symbol = data.split(":")[1]
         draft = default_draft(symbol)
         draft["amount"] = context.user_data["draft"].get("amount", 100.0)
@@ -617,7 +672,11 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await query.answer("🚨 Circuit Breaker đang bật! Hãy reset trước.", show_alert=True)
                 return
         draft["active"] = not draft["active"]
-        text, markup = build_editor_view(draft, is_new=context.user_data.get("is_new", False))
+        text, markup = build_editor_view(
+            draft,
+            is_new=context.user_data.get("is_new", False),
+            quick_mode=context.user_data.get("quick_mode"),
+        )
         await query.edit_message_text(text, reply_markup=markup, parse_mode="HTML")
         return
 
@@ -625,11 +684,16 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         draft = context.user_data["draft"]
         draft["cooldown_until"] = 0
         await query.answer("🔓 Đã gỡ cooldown cho cặp này!", show_alert=False)
-        text, markup = build_editor_view(draft, is_new=context.user_data.get("is_new", False))
+        text, markup = build_editor_view(
+            draft,
+            is_new=context.user_data.get("is_new", False),
+            quick_mode=context.user_data.get("quick_mode"),
+        )
         await query.edit_message_text(text, reply_markup=markup, parse_mode="HTML")
         return
 
     if data == "delete_pair":
+        context.user_data["quick_mode"] = None
         symbol = context.user_data["draft"]["symbol"]
         if user_id in USER_CONFIGS and symbol in USER_CONFIGS[user_id]:
             del USER_CONFIGS[user_id][symbol]
@@ -644,11 +708,15 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if warnings and data == "cfg_save":
             text, markup = build_editor_view(
-                draft, is_new=context.user_data.get("is_new", False), warnings=warnings
+                draft,
+                is_new=context.user_data.get("is_new", False),
+                warnings=warnings,
+                quick_mode=context.user_data.get("quick_mode"),
             )
             await query.edit_message_text(text, reply_markup=markup, parse_mode="HTML")
             return
 
+        context.user_data["quick_mode"] = None
         if draft.get("order_state") == "IDLE":
             draft["breakeven_moved"] = False
             draft["partial_tp_done"] = False
@@ -662,6 +730,7 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data.startswith("prompt:"):
+        context.user_data["quick_mode"] = None
         field = data.split(":")[1]
         context.user_data["editing_field"] = field
         draft = context.user_data["draft"]
@@ -793,6 +862,7 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pass
 
     context.user_data["editing_field"] = None
+    context.user_data["quick_mode"] = None
     warnings = validate_draft_risk(draft, get_market_price(draft["symbol"]))
     text, markup = build_editor_view(
         draft, is_new=context.user_data.get("is_new", False), warnings=warnings
